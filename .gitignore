@@ -1,0 +1,20 @@
+# Local agent instructions
+AGENTS.md
+
+# Data and checkpoints
+data/
+third_party/
+checkpoints/
+*.ckpt
+nusc_results/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Env and OS
+.env
+.DS_Store
