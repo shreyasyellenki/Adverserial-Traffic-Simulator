@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Rebuild the local environment after a fresh clone.
-# third_party/ is gitignored, so this script is what checks out CTG,
-# the trajdata fork, and spline-planner and installs them.
+# third_party/ and data/ are gitignored, so this script checks out CTG,
+# the trajdata fork, and spline-planner, installs them, and downloads the
+# nuScenes mini annotations and map expansion.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,6 +12,8 @@ CTG_REV="f916c008c3ecf2360bfa050639606eaab7c207f5"
 TRAJDATA_REV="79ea54ce36d8b2b09b4bb4b43579ef2520352158"
 PPLAN_REV="c3d172917f337531209149546670503fa8ed1d3c"
 
+NUSC_BASE="https://motional-nuscenes.s3.amazonaws.com/public/v1.0"
+
 clone_at() {
   local url="$1" dest="$2" rev="$3"
   if [[ ! -d "$dest/.git" ]]; then
@@ -18,6 +21,34 @@ clone_at() {
   fi
   git -C "$dest" fetch --depth 1 origin "$rev"
   git -C "$dest" checkout "$rev"
+}
+
+download_nuscenes() {
+  local mini_meta="data/nuscenes/v1.0-mini/scene.json"
+  local map_json="data/nuscenes/maps/expansion/boston-seaport.json"
+  if [[ -f "$mini_meta" && -f "$map_json" ]]; then
+    echo "nuScenes mini annotations and maps already present; skipping download."
+    return
+  fi
+
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+
+  # The public mini archive is about 4 GB and also contains camera and LiDAR.
+  # Only the v1.0-mini annotation folder is extracted. samples/ and sweeps/ are left in the archive.
+  echo "Downloading nuScenes mini annotations (about 4 GB; sensor files are not kept)..."
+  curl -fL --retry 3 -o "$tmp/v1.0-mini.tgz" "$NUSC_BASE/v1.0-mini.tgz"
+  mkdir -p data/nuscenes
+  tar -xzf "$tmp/v1.0-mini.tgz" -C data/nuscenes v1.0-mini
+
+  echo "Downloading nuScenes map expansion v1.3..."
+  curl -fL --retry 3 -o "$tmp/nuScenes-map-expansion-v1.3.zip" "$NUSC_BASE/nuScenes-map-expansion-v1.3.zip"
+  mkdir -p data/nuscenes/maps
+  unzip -q "$tmp/nuScenes-map-expansion-v1.3.zip" -d data/nuscenes/maps
+
+  rm -rf "$tmp"
+  trap - RETURN
 }
 
 if [[ ! -x .venv/bin/python ]]; then
@@ -73,4 +104,7 @@ clone_at "https://github.com/NVlabs/spline-planner.git" third_party/Pplan "$PPLA
 .venv/bin/python -m pip install -e third_party/Pplan --config-settings editable_mode=compat
 
 .venv/bin/python -c "import trajdata, tbsim, torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
+
+download_nuscenes
+
 echo "Setup finished. Activate with: source .venv/bin/activate"
