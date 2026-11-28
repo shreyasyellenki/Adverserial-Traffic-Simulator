@@ -32,6 +32,12 @@ A policy module in `scripts/` reuses that unet, the nuScenes normalization, and 
 
 Guidance calls the existing `EgoPathDistance` on the clean action estimate after the dynamics roll, then adds the proposal's velocity correction. The ego polyline stays the logged path, because the IDM adapter overwrites the sampled ego.
 
+### Flow matching interface and work split
+
+- **Jiachen** will implement `make_training_pair(x0, x1, t)` and `sample_euler(x0, velocity_fn, num_steps)` in `scripts/flow_matching.py` and test them on CPU. The sampler works on normalized acceleration and yaw-rate sequences. The callback `velocity_fn(x, t)` returns a tensor with the same shape as `x`. Here `t` is the flow time from 0 to 1.
+- **Nikhil** can start the CTG wrapper with a dummy velocity function that returns zeros. The wrapper handles map and history conditioning and uses CTG’s vehicle dynamics to convert sampled actions into positions and yaws in the existing rollout format.
+- **Shreyas** can set up the training launcher and nuScenes mini config in parallel. Once the sampler, wrapper, and launcher are connected, Jiachen will run the first short mini training job and check that the loss drops on a fixed batch and the sampled positions and yaws are finite.
+
 ## Training
 
 `third_party/CTG/scripts/train.py` builds the data module and a Lightning module from `algo_factory`. Do not edit `third_party`. A launcher, `scripts/run_fm_train.py`, registers a `flow` algorithm the same way `scripts/run_ctg_guidance.py` patches the rollout: wrap the factory, then run the existing trainer.
