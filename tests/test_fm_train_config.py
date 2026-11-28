@@ -88,6 +88,8 @@ def test_default_settings_match_the_mini_scene_editor_layout():
     assert MINI_TRAIN.batch_size < 100
     assert 100 <= MINI_TRAIN.num_steps < 1000
     assert MINI_TRAIN.algo_name == "flow"
+    assert MINI_TRAIN.wrapper_module == "scripts.flow_wrapper"
+    assert MINI_TRAIN.wrapper_class == "FlowTrafficModel"
     assert MINI_TRAIN.data_dirs == {"nusc_mini": "data/nuscenes"}
 
 
@@ -240,6 +242,8 @@ def test_settings_cannot_be_mutated():
         ({"data_dir": "  "}, "data_dir"),
         ({"cache_location": ""}, "cache_location"),
         ({"algo_name": ""}, "algo_name"),
+        ({"wrapper_module": " "}, "wrapper_module"),
+        ({"wrapper_class": ""}, "wrapper_class"),
         ({"horizon": 0}, "horizon"),
         ({"horizon": True}, "horizon"),
         ({"history_num_frames": -1}, "history_num_frames"),
@@ -276,4 +280,6 @@ def _defaults():
         "num_data_workers": MINI_TRAIN.num_data_workers,
         "rollout_enabled": MINI_TRAIN.rollout_enabled,
         "algo_name": MINI_TRAIN.algo_name,
+        "wrapper_module": MINI_TRAIN.wrapper_module,
+        "wrapper_class": MINI_TRAIN.wrapper_class,
     }

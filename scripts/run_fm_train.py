@@ -6,12 +6,20 @@ registered ``trajdata_nusc_diff`` config points both splits at nuScenes
 trainval and stores the dataset root outside ``trajdata_data_dirs``, so
 ``train.py --dataset_path`` does not select the mini split.
 
-This module does not import CTG. Later launch code has to import ``tbsim``
-inside the function that starts training, not at import time.
+``install_flow_factory`` patches CTG's algorithm factory before ``train.py``
+runs. The class named by ``wrapper_class`` in ``wrapper_module`` is built when
+the config's algorithm name matches ``algo_name``. That class has to accept
+``algo_config``, ``modality_shapes``, and ``registered_name``.
+
+This module does not import CTG. ``install_flow_factory`` imports
+``tbsim.algos.factory`` only when it is called without a factory module.
 """
 
+import importlib
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
+
+FACTORY_MODULE = "tbsim.algos.factory"
 
 
 def dataset_id(source):
@@ -54,7 +62,8 @@ class MiniTrainSettings:
     ``save_every_n_steps`` steps, or every ``num_steps`` when that field is
     left unset. ``sources`` names the trajdata splits. The dataset-directory
     key is the split name before the first hyphen, which is how trajdata
-    names ``nusc_mini`` and ``nusc_trainval-train``.
+    names ``nusc_mini`` and ``nusc_trainval-train``. ``wrapper_module`` and
+    ``wrapper_class`` name the flow model the factory builds for ``algo_name``.
     """
 
     sources: Tuple[str, ...] = ("nusc_mini",)
@@ -68,6 +77,8 @@ class MiniTrainSettings:
     num_data_workers: int = 1
     rollout_enabled: bool = False
     algo_name: str = "flow"
+    wrapper_module: str = "scripts.flow_wrapper"
+    wrapper_class: str = "FlowTrafficModel"
     save_every_n_steps: Optional[int] = None
 
     def __post_init__(self):
@@ -82,6 +93,8 @@ class MiniTrainSettings:
         _nonempty("data_dir", self.data_dir)
         _nonempty("cache_location", self.cache_location)
         _nonempty("algo_name", self.algo_name)
+        _nonempty("wrapper_module", self.wrapper_module)
+        _nonempty("wrapper_class", self.wrapper_class)
         _positive_int("horizon", self.horizon)
         _positive_int("history_num_frames", self.history_num_frames)
         _positive_int("num_steps", self.num_steps)
@@ -141,3 +154,93 @@ def apply_mini_overrides(config, settings=None):
     algo.history_num_frames_agents = settings.history_num_frames
     algo.step_time = settings.step_time
     return config
+
+
+class FlowWrapperMissing(ImportError):
+    """The flow algorithm cannot be built because its wrapper is not available."""
+
+
+def load_wrapper(settings=None):
+    """Return the wrapper class named by ``settings``.
+
+    A missing wrapper module or class raises ``FlowWrapperMissing`` and the
+    message names that module. An import error raised from inside the module
+    is left unchanged.
+    """
+    if settings is None:
+        settings = MINI_TRAIN
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    try:
+        module = importlib.import_module(settings.wrapper_module)
+    except ModuleNotFoundError as exc:
+        if _wrapper_itself_missing(exc, settings.wrapper_module):
+            raise FlowWrapperMissing(_missing_wrapper_message(settings)) from exc
+        raise
+    try:
+        return getattr(module, settings.wrapper_class)
+    except AttributeError as exc:
+        raise FlowWrapperMissing(_missing_class_message(settings)) from exc
+
+
+def install_flow_factory(factory_module=None, settings=None):
+    """Point ``algo_factory`` at the flow wrapper and return a restore function.
+
+    Pass ``factory_module`` in tests. The default imports CTG's factory, so
+    call this before ``train.py`` runs and do not call it at import time.
+    Names other than ``settings.algo_name`` keep the factory's original
+    behavior. Installing again replaces the previous patch instead of stacking.
+    """
+    if settings is None:
+        settings = MINI_TRAIN
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    if factory_module is None:
+        factory_module = importlib.import_module(FACTORY_MODULE)
+
+    current = factory_module.algo_factory
+    original = getattr(current, "__wrapped_factory__", current)
+
+    def algo_factory(config, modality_shapes):
+        if config.algo.name != settings.algo_name:
+            return original(config, modality_shapes)
+        return build_wrapper(load_wrapper(settings), config, modality_shapes)
+
+    algo_factory.__wrapped_factory__ = original
+    factory_module.algo_factory = algo_factory
+
+    def restore():
+        factory_module.algo_factory = original
+
+    return restore
+
+
+def build_wrapper(wrapper_cls, config, modality_shapes):
+    """Build the wrapper with the arguments CTG passes to its diffuser."""
+    return wrapper_cls(
+        algo_config=config.algo,
+        modality_shapes=modality_shapes,
+        registered_name=config.registered_name,
+    )
+
+
+def _missing_wrapper_message(settings):
+    return (
+        f"{settings.wrapper_module} is not importable, so the "
+        f"{settings.algo_name} algorithm cannot be built. Add "
+        f"{settings.wrapper_class} to that module."
+    )
+
+
+def _missing_class_message(settings):
+    return (
+        f"{settings.wrapper_module} has no {settings.wrapper_class}, so the "
+        f"{settings.algo_name} algorithm cannot be built."
+    )
+
+
+def _wrapper_itself_missing(exc, module_name):
+    missing = getattr(exc, "name", None)
+    if not isinstance(missing, str):
+        return False
+    return missing == module_name or module_name.startswith(missing + ".")
