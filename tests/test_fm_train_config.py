@@ -90,6 +90,10 @@ def test_default_settings_match_the_mini_scene_editor_layout():
     assert MINI_TRAIN.algo_name == "flow"
     assert MINI_TRAIN.wrapper_module == "scripts.flow_wrapper"
     assert MINI_TRAIN.wrapper_class == "FlowTrafficModel"
+    assert MINI_TRAIN.config_name == "trajdata_nusc_diff"
+    assert MINI_TRAIN.experiment_name == "fm_mini_smoke"
+    assert MINI_TRAIN.output_dir == "runs/fm_mini"
+    assert MINI_TRAIN.debug is False
     assert MINI_TRAIN.data_dirs == {"nusc_mini": "data/nuscenes"}
 
 
@@ -244,6 +248,10 @@ def test_settings_cannot_be_mutated():
         ({"algo_name": ""}, "algo_name"),
         ({"wrapper_module": " "}, "wrapper_module"),
         ({"wrapper_class": ""}, "wrapper_class"),
+        ({"config_name": ""}, "config_name"),
+        ({"experiment_name": " "}, "experiment_name"),
+        ({"output_dir": ""}, "output_dir"),
+        ({"debug": 0}, "bool"),
         ({"horizon": 0}, "horizon"),
         ({"horizon": True}, "horizon"),
         ({"history_num_frames": -1}, "history_num_frames"),
@@ -282,4 +290,8 @@ def _defaults():
         "algo_name": MINI_TRAIN.algo_name,
         "wrapper_module": MINI_TRAIN.wrapper_module,
         "wrapper_class": MINI_TRAIN.wrapper_class,
+        "config_name": MINI_TRAIN.config_name,
+        "experiment_name": MINI_TRAIN.experiment_name,
+        "output_dir": MINI_TRAIN.output_dir,
+        "debug": MINI_TRAIN.debug,
     }

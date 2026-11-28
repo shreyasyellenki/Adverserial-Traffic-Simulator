@@ -11,15 +11,29 @@ runs. The class named by ``wrapper_class`` in ``wrapper_module`` is built when
 the config's algorithm name matches ``algo_name``. That class has to accept
 ``algo_config``, ``modality_shapes``, and ``registered_name``.
 
-This module does not import CTG. ``install_flow_factory`` imports
-``tbsim.algos.factory`` only when it is called without a factory module.
+``main`` loads the wrapper, installs that patch, and points the registered
+experiment config through ``apply_mini_overrides`` before it runs
+``third_party/CTG/scripts/train.py``. ``config_name``, ``experiment_name``,
+``output_dir``, and ``debug`` are the launch values. A command-line
+``--config_name``, ``--config_file``, ``--name``, ``--output_dir``, or
+``--debug`` replaces the matching default.
+
+This module does not import CTG. The CTG factory and registry are imported
+only when a launch does not pass those modules in.
 """
 
 import importlib
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
 FACTORY_MODULE = "tbsim.algos.factory"
+REGISTRY_MODULE = "tbsim.configs.registry"
+TRAIN_SCRIPT = (
+    Path(__file__).resolve().parents[1] / "third_party" / "CTG" / "scripts" / "train.py"
+)
+_MISSING = object()
 
 
 def dataset_id(source):
@@ -64,6 +78,9 @@ class MiniTrainSettings:
     key is the split name before the first hyphen, which is how trajdata
     names ``nusc_mini`` and ``nusc_trainval-train``. ``wrapper_module`` and
     ``wrapper_class`` name the flow model the factory builds for ``algo_name``.
+    ``config_name`` is the registered CTG experiment. ``experiment_name`` and
+    ``output_dir`` are the smoke-run directory. ``debug`` adds ``--debug``
+    when the command line does not already pass it.
     """
 
     sources: Tuple[str, ...] = ("nusc_mini",)
@@ -79,6 +96,10 @@ class MiniTrainSettings:
     algo_name: str = "flow"
     wrapper_module: str = "scripts.flow_wrapper"
     wrapper_class: str = "FlowTrafficModel"
+    config_name: str = "trajdata_nusc_diff"
+    experiment_name: str = "fm_mini_smoke"
+    output_dir: str = "runs/fm_mini"
+    debug: bool = False
     save_every_n_steps: Optional[int] = None
 
     def __post_init__(self):
@@ -95,6 +116,9 @@ class MiniTrainSettings:
         _nonempty("algo_name", self.algo_name)
         _nonempty("wrapper_module", self.wrapper_module)
         _nonempty("wrapper_class", self.wrapper_class)
+        _nonempty("config_name", self.config_name)
+        _nonempty("experiment_name", self.experiment_name)
+        _nonempty("output_dir", self.output_dir)
         _positive_int("horizon", self.horizon)
         _positive_int("history_num_frames", self.history_num_frames)
         _positive_int("num_steps", self.num_steps)
@@ -103,6 +127,8 @@ class MiniTrainSettings:
         _positive_number("step_time", self.step_time)
         if not isinstance(self.rollout_enabled, bool):
             raise TypeError("rollout_enabled must be a bool")
+        if not isinstance(self.debug, bool):
+            raise TypeError("debug must be a bool")
         if self.save_every_n_steps is not None:
             _positive_int("save_every_n_steps", self.save_every_n_steps)
 
@@ -244,3 +270,153 @@ def _wrapper_itself_missing(exc, module_name):
     if not isinstance(missing, str):
         return False
     return missing == module_name or module_name.startswith(missing + ".")
+
+
+def install_config_override(registry_module=None, settings=None):
+    """Return registered configs with the mini settings applied.
+
+    The registry's own function is called first, which clones the stored
+    experiment, and the clone is then overwritten. Installing again replaces
+    the previous patch instead of stacking.
+    """
+    if settings is None:
+        settings = MINI_TRAIN
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    if registry_module is None:
+        registry_module = importlib.import_module(REGISTRY_MODULE)
+
+    current = registry_module.get_registered_experiment_config
+    original = getattr(current, "__wrapped_registry__", current)
+
+    def get_registered_experiment_config(registered_name):
+        return apply_mini_overrides(original(registered_name), settings)
+
+    get_registered_experiment_config.__wrapped_registry__ = original
+    registry_module.get_registered_experiment_config = get_registered_experiment_config
+
+    def restore():
+        registry_module.get_registered_experiment_config = original
+
+    return restore
+
+
+def build_train_argv(user_args, settings=None, train_script=None):
+    """Return the argument vector for CTG's ``train.py``.
+
+    Values already present on ``user_args`` are kept. Missing launch values
+    come from ``settings``. Other arguments are forwarded unchanged.
+    """
+    if settings is None:
+        settings = MINI_TRAIN
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    if train_script is None:
+        train_script = TRAIN_SCRIPT
+    args = list(user_args)
+    additions = []
+    has_config = _provided(args, "--config_name") or _provided(args, "--config_file")
+    if not has_config:
+        additions.extend(["--config_name", settings.config_name])
+    if not _provided(args, "--name"):
+        additions.extend(["--name", settings.experiment_name])
+    if not _provided(args, "--output_dir"):
+        additions.extend(["--output_dir", settings.output_dir])
+    if settings.debug and not _option_present(args, "--debug"):
+        additions.append("--debug")
+    return [str(train_script), *args, *additions]
+
+
+def run_train_script(argv):
+    """Run CTG's training script with ``argv`` without importing it here first."""
+    import runpy
+
+    previous = sys.argv
+    sys.argv = list(argv)
+    try:
+        runpy.run_path(str(argv[0]), run_name="__main__")
+    finally:
+        sys.argv = previous
+
+
+def main(
+    argv=None,
+    settings=None,
+    factory_module=None,
+    registry_module=None,
+    runner=None,
+    train_script=None,
+):
+    """Launch one smoke training run.
+
+    ``argv`` is the list of arguments after this script's name. The wrapper
+    is loaded before either patch, and both patches are installed before the
+    training script is loaded. A missing wrapper prints its message and
+    returns 1 without starting training. Pass ``runner`` to receive the
+    argument vector instead of executing ``train.py``.
+    """
+    if settings is None:
+        settings = MINI_TRAIN
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    user_args = list(sys.argv[1:] if argv is None else argv)
+    script = TRAIN_SCRIPT if train_script is None else Path(train_script)
+    if not script.is_file():
+        print(
+            f"{script} is missing. Run bash scripts/setup.sh from the repo root.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        train_argv = build_train_argv(user_args, settings, script)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+    restore_factory = None
+    restore_registry = None
+    try:
+        load_wrapper(settings)
+        restore_factory = install_flow_factory(factory_module, settings)
+        restore_registry = install_config_override(registry_module, settings)
+        if runner is None:
+            run_train_script(train_argv)
+        else:
+            runner(train_argv)
+    except FlowWrapperMissing as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    finally:
+        if restore_registry is not None:
+            restore_registry()
+        if restore_factory is not None:
+            restore_factory()
+    return 0
+
+
+def _option_present(args, option):
+    prefix = option + "="
+    return any(arg == option or arg.startswith(prefix) for arg in args)
+
+
+def _flag_value(args, flag):
+    prefix = flag + "="
+    for index, arg in enumerate(args):
+        if arg == flag:
+            if index + 1 >= len(args) or str(args[index + 1]).startswith("--"):
+                raise ValueError(f"{flag} needs a value")
+            return args[index + 1]
+        if arg.startswith(prefix):
+            value = arg[len(prefix):]
+            if value == "":
+                raise ValueError(f"{flag} needs a value")
+            return value
+    return _MISSING
+
+
+def _provided(args, flag):
+    return _flag_value(args, flag) is not _MISSING
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
