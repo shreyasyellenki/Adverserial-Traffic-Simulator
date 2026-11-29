@@ -7,11 +7,15 @@ adds ``ego_path_distance`` for one moving vehicle per scene. The weight is
 ``EGO_PATH_COST_WEIGHT`` when that variable is set, and 1 otherwise.
 
 Run it from the repository root with the same arguments as ``scene_editor.py``.
+Add ``--flow`` to load a Flow Matching checkpoint and profile its sampler.
 """
 
 import os
+import runpy
 import sys
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -88,7 +92,49 @@ def guided_rollout_with_cost(idm_rollout, weight):
     return guided_rollout
 
 
-def install_guidance(weight):
+def profile_flow_rollout(rollout):
+    """Log the actual network calls and elapsed time for each rollout batch."""
+    def profiled(env, policy, policy_model, **kwargs):
+        if policy_model.algo_config.name != "flow":
+            raise ValueError("--flow requires a Flow Matching checkpoint and config.json.")
+        sampler = policy_model.ema_policy if policy_model.use_ema else policy_model.nets["policy"]
+        network_evaluations = 0
+
+        def count_forward(_module, _inputs, _output):
+            nonlocal network_evaluations
+            network_evaluations += 1
+
+        hook = sampler.model.register_forward_hook(count_forward)
+        started = perf_counter()
+        try:
+            result = rollout(env, policy, policy_model, **kwargs)
+        finally:
+            hook.remove()
+        print(
+            f"Flow rollout: scenes={kwargs['scene_indices']}, euler_steps={sampler.num_steps}, "
+            f"network_evaluations={network_evaluations}, wall_time_s={perf_counter() - started:.3f}"
+        )
+        return result
+
+    return profiled
+
+
+@contextmanager
+def flow_model_loader():
+    from tbsim.evaluation import policy_composers
+
+    from scripts.flow_wrapper import FlowTrafficModel
+
+    # Keep CTG's Diffuser eval class so its rollout still initializes guidance.
+    original = policy_composers.DiffuserTrafficModel
+    policy_composers.DiffuserTrafficModel = FlowTrafficModel
+    try:
+        yield
+    finally:
+        policy_composers.DiffuserTrafficModel = original
+
+
+def install_guidance(weight, *, profile_flow=False):
     import tbsim.utils.scene_edit_utils as scene_edit_utils
 
     from scripts.ego_path_cost import register_cost
@@ -98,6 +144,8 @@ def install_guidance(weight):
     scene_edit_utils.guided_rollout = guided_rollout_with_cost(
         scene_edit_utils.guided_rollout, weight
     )
+    if profile_flow:
+        scene_edit_utils.guided_rollout = profile_flow_rollout(scene_edit_utils.guided_rollout)
 
 
 def main(argv=None):
@@ -109,15 +157,26 @@ def main(argv=None):
     except ValueError:
         print("EGO_PATH_COST_WEIGHT must be a number.", file=sys.stderr)
         return 1
-    install_guidance(weight)
+    args = (sys.argv if argv is None else argv)[1:]
+    flow = "--flow" in args
+    if flow:
+        args = [arg for arg in args if arg != "--flow"] + ["--eval_class", "Diffuser"]
+        if not any(arg == "--prefix" or arg.startswith("--prefix=") for arg in args):
+            args.extend(["--prefix", "flow_"])
+    install_guidance(weight, profile_flow=flow)
+    model_name = "Flow Matching" if flow else "Diffusion"
     print(
         f"IDM ego adapter is on. ego_path_distance weight is {weight:.3f}. "
-        "The diffuser still controls every agent except the guided vehicle and the ego."
+        f"Traffic model: {model_name}."
     )
-    import runpy
 
-    sys.argv = [str(SCENE_EDITOR), *(sys.argv[1:] if argv is None else argv[1:])]
-    runpy.run_path(str(SCENE_EDITOR), run_name="__main__")
+    previous_argv = sys.argv
+    sys.argv = [str(SCENE_EDITOR), *args]
+    try:
+        with flow_model_loader() if flow else nullcontext():
+            runpy.run_path(str(SCENE_EDITOR), run_name="__main__")
+    finally:
+        sys.argv = previous_argv
     return 0
 
 

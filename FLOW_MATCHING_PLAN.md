@@ -2,7 +2,9 @@
 
 This is the plan for the next experiment. The midway diffusion side stays as the comparison column: the released CTG checkpoint, the IDM ego in `scripts/idm_ctg_adapter.py`, and `ego_path_distance` in `scripts/ego_path_cost.py`. The weight sweep at 1, 2, and 5 is already done. Do not rerun it and do not retrain CTG.
 
-The flow matching functions, the CTG wrapper, the training launcher, and the mini config are in. Nothing has been trained. Read `FM_run.md` for the smoke command, the Mac limits, and the check that closes the first job.
+Jiachen completed the 300-step nuScenes mini training and tested the final
+checkpoint in a closed-loop IDM rollout on `scene-0916`. See [FM_run.md](FM_run.md)
+for results, commands, and the Drive file list.
 
 The proposal's next experiment is the same generator with a different sampler. Flow matching uses the same conditioning and the same action output, the straight path `x_t = (1-t) x_0 + t x_1`, the velocity loss `||v_θ(x_t, t, c) - (x_1 - x_0)||^2`, and guidance `x̂_1 = x_t + (1-t) v_θ` with `-λ ∇_{x_t} J(x̂_1)` added to the velocity.
 
@@ -39,7 +41,8 @@ Guidance calls the existing `EgoPathDistance` on the clean action estimate after
 - **Jiachen** implemented the training pair, loss, Euler sampler, and guidance correction in `scripts/flow_matching.py`. `make_training_pair(x0, x1, t)` returns `(x_t, target_velocity)`. Pass the model output and target to `flow_loss(predicted_velocity, target_velocity)`. The sampler `sample_euler(x0, velocity_fn, num_steps)` takes normalized acceleration and yaw-rate sequences. The callback `velocity_fn(x, t)` receives one flow time per batch row as a `[batch]` tensor and returns a tensor with the same shape as `x`. Flow time runs from 0 to 1.
 - For guided sampling, the callback can call `guided_velocity(x, t, velocity_fn, cost_fn, weight, frozen_mask)`, where the inner `velocity_fn` predicts the base velocity. `cost_fn` decodes the estimated clean actions with CTG dynamics and returns a differentiable scalar. Pass a boolean `[batch]` mask on the same device as the actions to skip the correction for ego or stationary rows.
 - **Nikhil** added the CTG wrapper, `FlowTrafficModel` in `scripts/flow_wrapper.py`, constructed as `FlowTrafficModel(algo_config, modality_shapes, registered_name)`. It is `DiffuserTrafficModel` with the policy's loss and sampler swapped, so CTG's batch path, conditioning dropout, EMA, validation, and `get_action` are unchanged and the state dict has the diffuser's keys. Each network call rolls the scaled actions through CTG's unicycle dynamics into the six-channel state the unet was built for, and the output is a velocity over acceleration and yaw rate. Sampling returns the same positions and yaws as the diffuser. Stationary rows (`current_speed`) are held at zero action and get no guidance. Guidance reads the guidance configs CTG already uses, including `ego_path_distance`, summed over the guided rows rather than averaged. `algo_config.flow_num_steps` (default 10) and `algo_config.flow_guidance_scale` (default 1.0) set the sampler, or call `set_flow_sampling` on a loaded model. Classifier-free guidance is not supported.
-- **Shreyas** has the training launcher and the nuScenes mini config in `scripts/run_fm_train.py`. `MINI_TRAIN` is the only object to edit for a smoke run. It clones the registered `trajdata_nusc_diff` config, points both splits at `nusc_mini`, and registers the algorithm name `flow` before `train.py` loads. `third_party/` is not edited. Jiachen runs the smoke job. Read `FM_run.md` for that command and the pass condition.
+- **Shreyas** wrote the training launcher and the nuScenes mini config in `scripts/run_fm_train.py`. `MINI_TRAIN` defines the smoke run. It clones the registered `trajdata_nusc_diff` config, points both splits at `nusc_mini`, and registers the algorithm name `flow` before `train.py` loads.
+- **Jiachen** ran the mini training on AWS, checked loss on a fixed batch and finite trajectory samples, and saved the final weights. He added `--flow` to `scripts/run_ctg_guidance.py`, ran the 100-step IDM and ego-path guidance check, and scored the output with the existing tools.
 
 ## Training
 
@@ -52,11 +55,17 @@ Two data settings, one architecture:
 
 ## Closed-loop comparison
 
-`scripts/run_ctg_fm.py` loads the flow checkpoint and otherwise follows `GUIDANCE_run.md`: same 10 mini scenes, seed 0, `current_speed`, IDM ego, `ego_path_distance` at weights 1, 2, and 5. Default sampler is 10 Euler steps, against CTG's 100 diffusion steps. Record function evaluations and wall clock per scene.
+`scripts/run_ctg_guidance.py --flow` loads the Flow Matching checkpoint and
+uses the existing scene editor, IDM ego, and guidance. For the formal
+comparison use the same 10 mini scenes, seed 0, `current_speed`, and
+`ego_path_distance` at weights 1, 2, and 5. The default sampler is 10 Euler
+steps, versus CTG's 100 diffusion steps. With one scene per batch, the runner
+logs actual network calls and elapsed time for each scene.
 
 The diffusion numbers already measured stay the other column: failure, box collision, disk off-road, realism deviation, ego collisions, near misses, and minimum TTC. The claim to test is the proposal's: flow matching is faster, and realism drops faster as the weight grows because there are fewer repair steps.
 
-`FM_run.md` has the smoke command and the Mac limits. The trainval command and the closed-loop command are not in it yet.
+`FM_run.md` has the mini training and closed-loop commands and the Mac limits.
+The trainval training command still needs to be added.
 
 ## Tests on the Mac
 
@@ -72,5 +81,7 @@ The ego-path cost does not require the adversary to arrive when the ego does, wh
 
 1. **Done.** Add the interpolant, velocity loss, Euler step, and guided velocity update in `scripts/flow_matching.py`, with CPU tests.
 2. **Done.** Add `scripts/flow_wrapper.py` so sampling returns the same positions and yaws as the diffuser. The launcher already calls this class.
-3. Run the smoke job in `FM_run.md`.
-4. Add the trainval training config, then the closed-loop runner that reuses the IDM adapter and the ego-path cost and records step count and wall clock. Add those commands to `FM_run.md` when they exist. The guidance scale has not been tuned: on an untrained network a toy cost needed a scale near 1000 to move samples to its target, so sweep it before the weight comparison.
+3. **Done.** Run the 300-step mini training and record the fixed-batch and finite-sample checks in `FM_run.md`.
+4. **Done.** Connect the Flow Matching checkpoint to the existing closed-loop runner and verify the IDM, guidance, timing, and scoring path on one mini scene.
+5. Add the trainval training config with separate splits and resumable checkpoints. Agree on a step or GPU-hour limit before launching the comparison training on AWS.
+6. Use the trainval checkpoint to check the guidance scale on a few scenes, then run the full comparison. Use the same GPU type for the timing comparison with CTG.

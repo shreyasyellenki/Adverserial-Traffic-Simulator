@@ -1,8 +1,8 @@
-# Flow matching mini smoke training
+# Flow Matching mini training and closed-loop handoff
 
-This is the handoff for the first flow-matching training job. It checks that the launcher, the wrapper, and the sampler train on the 10-scene mini split. It is not the comparison against the released CTG checkpoint, and it is not a closed-loop rollout.
+Jiachen ran and verified the 300-step Flow Matching training on nuScenes mini. He added `--flow` to the existing guidance runner and used the final mini checkpoint to test the IDM ego, ego-path guidance, and scoring on `scene-0916`.
 
-Do not download the nuScenes trainval split, camera, or LiDAR. Do not retrain CTG. Do not run the scene editor for this job.
+Use the mini annotations and maps for the runs below. Formal trainval training is a separate job.
 
 ## Where to run it
 
@@ -35,12 +35,15 @@ The scene-editor edit in `CTG_run.md` is not part of this command. Run from the 
 ## Command
 
 ```bash
-python scripts/run_fm_train.py --debug
+python -m pip install 'imageio==2.37.0'
+python -m scripts.run_fm_train --debug
 ```
+
+Use the GPU environment's Python for both commands. CTG imports `imageio` when it loads the trainer.
 
 `--debug` turns wandb off. Without it, CTG's trainer expects `WANDB_APIKEY` and will not start. Debug also asks for validation every 5 steps. Rollout stays off, so this job does not enter the simulator.
 
-The run directory is `runs/fm_mini/fm_mini_smoke/`. The config for the first launch is `runs/fm_mini/fm_mini_smoke/run0/config.json`. If that experiment directory already exists, `train.py` waits on stdin before overwriting it. A cluster job will stall there. On a rerun, pass `--remove_exp_dir` so the old directory is removed without a prompt.
+The run directory is `runs/fm_mini/fm_mini_smoke/`. The config for the first launch is `runs/fm_mini/fm_mini_smoke/run0/config.json`. Use a fresh `--name` on a rerun to keep the existing results and avoid the overwrite prompt.
 
 `--debug` does not write the terminal log to a file. Keep the job stdout.
 
@@ -62,6 +65,79 @@ EMA in the registered diffuser config starts at step 4000, which this 300-step r
 - any checkpoint written under that run's `checkpoints/` directory
 - wall time, GPU type, and `torch.__version__`
 
-## Not this run
+## Mini result
 
-The trainval training job and the closed-loop comparison are separate commands. They are not in this file yet. Do not download trainval for the smoke job.
+On an NVIDIA A10G with PyTorch `1.11.0+cu113`, the verified run finished
+300 steps in 215.92 s. With the same training batch and the same sampled noise
+and flow times, the loss went from 11.7856 to 4.9249. One sample per agent in
+that batch produced finite positions and yaws for all four 52-step tracks.
+The run saved `iter300_final_weights.ckpt`, the final weights for inference,
+along with the config, log, samples, and `verification.json`. Both training
+and validation used mini, so this run checks integration.
+
+## Closed-loop mini check
+
+Use the CTG mini rollout setup in [GUIDANCE_run.md](GUIDANCE_run.md). In the
+existing guidance command, add `--flow`, point `--policy_ckpt_dir` at the
+Flow Matching run directory, and use its checkpoint key and a new output
+directory. Use a checkpoint directory containing only the matching
+`config.json`. The runner uses CTG's Diffuser evaluation path to keep the
+existing guidance and IDM hooks active while loading the Flow Matching model.
+
+Save the following as `one_scene.json` on EC2. It selects `scene-0916`.
+
+```json
+{
+  "trajdata": {
+    "trajdata_source_test": ["nusc_mini"],
+    "trajdata_data_dirs": {"nusc_mini": "data/nuscenes"},
+    "trajdata_cache_location": "data/cache",
+    "eval_scenes": [9],
+    "num_scenes_to_evaluate": 1
+  }
+}
+```
+
+Run this from the repo root with the GPU environment's Python executable.
+
+```bash
+EGO_PATH_COST_WEIGHT=1.0 python scripts/run_ctg_guidance.py --flow \
+  --config_file one_scene.json \
+  --results_root_dir nusc_results/fm-mini-closed-loop-check \
+  --prefix flow_ \
+  --num_scenes_per_batch 1 \
+  --env trajdata \
+  --policy_ckpt_dir runs/fm_mini/fm_mini_verified \
+  --policy_ckpt_key iter300_final_weights.ckpt \
+  --editing_source config heuristic \
+  --registered_name trajdata_nusc_diff \
+  --seed 0
+```
+
+The `Flow rollout` line reports the Euler step count per sample, total network
+evaluations and the elapsed time for that scene. Keep the generated
+`flow_scene_edit_eval/data.hdf5` and `stats.json` and use the same CTG results
+parser as in [GUIDANCE_run.md](GUIDANCE_run.md).
+
+The mini checkpoint completed all 100 simulation steps in `scene-0916` on an
+NVIDIA A10G. IDM controlled the ego, and CTG initialized the stock guidance
+and the ego-path cost at weight 1.0. The run exported 33 finite tracks at the
+same starting positions as the earlier CTG run. It used 10 Euler steps per
+sample, called the network 200 times, and took 177.499 s in the rollout.
+Both CTG result CSVs were written. The ego scorer found no collision or near
+miss and reported a minimum TTC of 0.739 s for this scene.
+
+## Files to share on Drive
+
+The folder `fm-mini-results-2026-11-29-for-drive` contains the final mini
+weights, training config and verification, and the exported `scene-0916`
+rollout with logs and score CSVs. Its `README.md` points to the relevant
+results in each subfolder.
+
+## Next AWS run
+
+The team needs a trainval training configuration with separate training and
+validation splits, resumable checkpoints, and an agreed step or GPU-hour
+limit for the first run. Once the configuration and limit are ready, Jiachen
+can run training on AWS. With that checkpoint, check the guidance scale on a
+small set of scenes before running the full comparison.

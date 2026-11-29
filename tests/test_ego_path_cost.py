@@ -6,6 +6,7 @@ synthetic batches. No checkpoint or GPU is required.
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -27,11 +28,74 @@ from scripts.ego_path_cost import (  # noqa: E402
     positions_to_world,
 )
 from scripts.idm_ctg_adapter import world_frame  # noqa: E402
+from scripts import run_ctg_guidance  # noqa: E402
 from scripts.run_ctg_guidance import (  # noqa: E402
     apply_cost,
     cost_weight,
     guided_rollout_with_cost,
 )
+
+
+@pytest.mark.parametrize("flow", [False, True])
+def test_guidance_runner_selects_flow_only_when_requested(flow, tmp_path, monkeypatch):
+    import runpy
+
+    original = object()
+    flow_model = object()
+    composers = SimpleNamespace(DiffuserTrafficModel=original)
+    monkeypatch.setitem(sys.modules, "tbsim.evaluation", SimpleNamespace(policy_composers=composers))
+    monkeypatch.setitem(sys.modules, "scripts.flow_wrapper", SimpleNamespace(FlowTrafficModel=flow_model))
+    editor = tmp_path / "scene_editor.py"
+    editor.touch()
+    monkeypatch.setattr(run_ctg_guidance, "SCENE_EDITOR", editor)
+    installed = []
+    monkeypatch.setattr(
+        run_ctg_guidance, "install_guidance", lambda weight, **kwargs: installed.append(kwargs)
+    )
+    original_argv = sys.argv
+
+    def run_editor(path, run_name):
+        assert path == str(editor)
+        assert run_name == "__main__"
+        assert composers.DiffuserTrafficModel is (flow_model if flow else original)
+        assert "--flow" not in sys.argv
+        assert sys.argv[sys.argv.index("--eval_class") + 1] == "Diffuser"
+        if flow:
+            assert sys.argv[sys.argv.index("--prefix") + 1] == "flow_"
+        else:
+            assert "--prefix" not in sys.argv
+
+    monkeypatch.setattr(runpy, "run_path", run_editor)
+    args = ["runner", "--eval_class", "Diffuser"]
+    if flow:
+        args.append("--flow")
+    assert run_ctg_guidance.main(args) == 0
+    assert installed[0].get("profile_flow", False) is flow
+    assert composers.DiffuserTrafficModel is original
+    assert sys.argv is original_argv
+
+
+def test_flow_profile_counts_network_calls_and_removes_hook(capsys):
+    network = torch.nn.Identity()
+    sampler = SimpleNamespace(model=network, num_steps=10)
+    model = SimpleNamespace(
+        algo_config=SimpleNamespace(name="flow"),
+        use_ema=False,
+        nets={"policy": sampler},
+    )
+
+    def rollout(env, policy, policy_model, **kwargs):
+        network(torch.zeros(1))
+        network(torch.zeros(1))
+        return "result"
+
+    profiled = run_ctg_guidance.profile_flow_rollout(rollout)
+    assert profiled(None, None, model, scene_indices=[1]) == "result"
+    output = capsys.readouterr().out
+    assert "euler_steps=10" in output
+    assert "network_evaluations=2" in output
+    assert "wall_time_s=" in output
+    assert not network._forward_hooks
 
 
 def world_matrix(yaw, origin):
