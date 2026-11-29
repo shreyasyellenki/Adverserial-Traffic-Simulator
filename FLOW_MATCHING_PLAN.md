@@ -1,6 +1,8 @@
 # Flow matching model and training
 
-This is the plan for the next experiment. The standalone flow-matching functions and CPU tests are implemented. CTG integration and training are pending. The midway diffusion side stays as the comparison column: the released CTG checkpoint, the IDM ego in `scripts/idm_ctg_adapter.py`, and `ego_path_distance` in `scripts/ego_path_cost.py`. The weight sweep at 1, 2, and 5 is already done. Do not rerun it and do not retrain CTG.
+This is the plan for the next experiment. The midway diffusion side stays as the comparison column: the released CTG checkpoint, the IDM ego in `scripts/idm_ctg_adapter.py`, and `ego_path_distance` in `scripts/ego_path_cost.py`. The weight sweep at 1, 2, and 5 is already done. Do not rerun it and do not retrain CTG.
+
+The flow matching functions, the CTG wrapper, the training launcher, and the mini config are in. Nothing has been trained. Read `FM_run.md` for the smoke command, the Mac limits, and the check that closes the first job.
 
 The proposal's next experiment is the same generator with a different sampler. Flow matching uses the same conditioning and the same action output, the straight path `x_t = (1-t) x_0 + t x_1`, the velocity loss `||v_θ(x_t, t, c) - (x_1 - x_0)||^2`, and guidance `x̂_1 = x_t + (1-t) v_θ` with `-λ ∇_{x_t} J(x̂_1)` added to the velocity.
 
@@ -36,19 +38,17 @@ Guidance calls the existing `EgoPathDistance` on the clean action estimate after
 
 - **Jiachen** implemented the training pair, loss, Euler sampler, and guidance correction in `scripts/flow_matching.py`. `make_training_pair(x0, x1, t)` returns `(x_t, target_velocity)`. Pass the model output and target to `flow_loss(predicted_velocity, target_velocity)`. The sampler `sample_euler(x0, velocity_fn, num_steps)` takes normalized acceleration and yaw-rate sequences. The callback `velocity_fn(x, t)` receives one flow time per batch row as a `[batch]` tensor and returns a tensor with the same shape as `x`. Flow time runs from 0 to 1.
 - For guided sampling, the callback can call `guided_velocity(x, t, velocity_fn, cost_fn, weight, frozen_mask)`, where the inner `velocity_fn` predicts the base velocity. `cost_fn` decodes the estimated clean actions with CTG dynamics and returns a differentiable scalar. Pass a boolean `[batch]` mask on the same device as the actions to skip the correction for ego or stationary rows.
-- **Nikhil** can start the CTG wrapper with a dummy velocity function that returns zeros. The wrapper handles map and history conditioning and uses CTG’s vehicle dynamics to convert sampled actions into positions and yaws in the existing rollout format.
-- **Shreyas** can set up the training launcher and nuScenes mini config in parallel. Once the sampler, wrapper, and launcher are connected, Jiachen will run the first short mini training job and check that the loss drops on a fixed batch and the sampled positions and yaws are finite.
+- **Nikhil** added the CTG wrapper, `FlowTrafficModel` in `scripts/flow_wrapper.py`, constructed as `FlowTrafficModel(algo_config, modality_shapes, registered_name)`. It is `DiffuserTrafficModel` with the policy's loss and sampler swapped, so CTG's batch path, conditioning dropout, EMA, validation, and `get_action` are unchanged and the state dict has the diffuser's keys. Each network call rolls the scaled actions through CTG's unicycle dynamics into the six-channel state the unet was built for, and the output is a velocity over acceleration and yaw rate. Sampling returns the same positions and yaws as the diffuser. Stationary rows (`current_speed`) are held at zero action and get no guidance. Guidance reads the guidance configs CTG already uses, including `ego_path_distance`, summed over the guided rows rather than averaged. `algo_config.flow_num_steps` (default 10) and `algo_config.flow_guidance_scale` (default 1.0) set the sampler, or call `set_flow_sampling` on a loaded model. Classifier-free guidance is not supported.
+- **Shreyas** has the training launcher and the nuScenes mini config in `scripts/run_fm_train.py`. `MINI_TRAIN` is the only object to edit for a smoke run. It clones the registered `trajdata_nusc_diff` config, points both splits at `nusc_mini`, and registers the algorithm name `flow` before `train.py` loads. `third_party/` is not edited. Jiachen runs the smoke job. Read `FM_run.md` for that command and the pass condition.
 
 ## Training
 
-`third_party/CTG/scripts/train.py` builds the data module and a Lightning module from `algo_factory`. Do not edit `third_party`. A launcher, `scripts/run_fm_train.py`, registers a `flow` algorithm the same way `scripts/run_ctg_guidance.py` patches the rollout: wrap the factory, then run the existing trainer.
-
-The Lightning module copies the batch path in `DiffuserTrafficModel.training_step` (agent-centric conversion, conditioning dropout) and swaps only the loss. Match the registered `trajdata_nusc_diff` settings that define the comparison: horizon 52, history 30, dt 0.1, map encoder, Adam learning rate, batch size, and EMA. Eval already reads `ema_policy`, so keep EMA.
+`third_party/CTG/scripts/train.py` builds the data module and a Lightning module from `algo_factory`. `scripts/run_fm_train.py` wraps that factory and the config registry, then runs the existing trainer. The wrapper subclasses `DiffuserTrafficModel`, so it runs that class's `training_step` batch path (agent-centric conversion, conditioning dropout) and swaps only the loss. Match the registered `trajdata_nusc_diff` settings that define the comparison: horizon 52, history 30, dt 0.1, map encoder, Adam learning rate, and EMA. Eval already reads `ema_policy`, so keep EMA. The smoke run is 300 steps, so EMA, which starts at step 4000, will not have moved.
 
 Two data settings, one architecture:
 
-- Smoke job: `nusc_mini` and the existing `data/nuscenes` cache. A few hundred steps. Done when the loss on a fixed batch drops and one sample has finite positions and yaws.
-- Comparison job: nuScenes trainval annotations and maps only, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Cap the first run well under the released checkpoint's 70k iterations, save resumable checkpoints, and stop if validation loss diverges. The 70k-iteration CTG budget is not assumed.
+- Smoke job: wired. `nusc_mini` and the existing `data/nuscenes` cache, a few hundred steps, rollout off. Read `FM_run.md`.
+- Comparison job: not wired. nuScenes trainval annotations and maps only, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Cap the first run well under the released checkpoint's 70k iterations, save resumable checkpoints, and stop if validation loss diverges. The 70k-iteration CTG budget is not assumed.
 
 ## Closed-loop comparison
 
@@ -56,17 +56,13 @@ Two data settings, one architecture:
 
 The diffusion numbers already measured stay the other column: failure, box collision, disk off-road, realism deviation, ego collisions, near misses, and minimum TTC. The claim to test is the proposal's: flow matching is faster, and realism drops faster as the weight grows because there are fewer repair steps.
 
-When the runners exist, `FM_run.md` should carry the smoke command, the trainval command, the eval command, and the Mac limits, in the same form as `GUIDANCE_run.md`.
+`FM_run.md` has the smoke command and the Mac limits. The trainval command and the closed-loop command are not in it yet.
 
 ## Tests on the Mac
 
-In `tests/test_flow_matching.py`, without importing CTG:
+Launcher tests, all without importing CTG: `tests/test_fm_train_config.py` checks the mini override, `tests/test_fm_factory.py` checks that the name `flow` builds the wrapper and that a missing `scripts/flow_wrapper.py` stops with that module name, and `tests/test_fm_launcher.py` checks that both patches are installed before `train.py` would load and that a missing wrapper never starts training.
 
-- Endpoints: `t = 0` returns noise and `t = 1` returns the data sample.
-- The loss target equals `x_1 - x_0`, and the loss equals a hand-computed mean square.
-- Euler integration of a constant field lands on the data sample.
-- A synthetic path cost produces a correction toward the path. Channels the cost does not depend on get zero correction in this test.
-- The ego and stationary rows retain their base velocity.
+`tests/test_flow_matching.py` covers the interpolant, loss, Euler step, and guidance correction. `tests/test_flow_wrapper.py` covers the wrapper's CTG-free parts: the flow-time mapping, the masked loss, the sampling loop with a zero velocity, held stationary rows, and the summed guidance cost. `FlowTrafficModel` itself needs CTG, so its test is skipped on the Mac.
 
 ## Outside this plan
 
@@ -74,7 +70,7 @@ The ego-path cost does not require the adversary to arrive when the ego does, wh
 
 ## Implementation steps
 
-1. **Done.** Add the interpolant, velocity loss, Euler step, and guided velocity update, with CPU tests that do not import CTG.
-2. Wrap CTG's TemporalMapUnet, normalization, and unicycle dynamics so sampling returns the same positions and yaws as the diffuser.
-3. Add a launcher that registers the flow module on CTG's trainer, plus the mini smoke config, the trainval cluster config, and `FM_run.md`.
-4. Add a closed-loop runner that reuses the IDM adapter and the ego-path cost, and records step count and wall clock.
+1. **Done.** Add the interpolant, velocity loss, Euler step, and guided velocity update in `scripts/flow_matching.py`, with CPU tests.
+2. **Done.** Add `scripts/flow_wrapper.py` so sampling returns the same positions and yaws as the diffuser. The launcher already calls this class.
+3. Run the smoke job in `FM_run.md`.
+4. Add the trainval training config, then the closed-loop runner that reuses the IDM adapter and the ego-path cost and records step count and wall clock. Add those commands to `FM_run.md` when they exist. The guidance scale has not been tuned: on an untrained network a toy cost needed a scale near 1000 to move samples to its target, so sweep it before the weight comparison.
