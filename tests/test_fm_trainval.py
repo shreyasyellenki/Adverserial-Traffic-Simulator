@@ -5,6 +5,8 @@ CTG is not imported.
 """
 
 import copy
+import os
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +28,7 @@ from scripts.run_fm_train import (  # noqa: E402
     install_checkpoint_interval,
     install_resume,
     main,
+    select_settings,
     take_resume,
 )
 from tests.test_fm_train_config import stock_config  # noqa: E402
@@ -642,3 +645,271 @@ def test_a_later_resume_install_replaces_the_previous_path():
     }
     restore()
     assert LocalTrainer.fit is original
+
+
+def fake_flow_class(monkeypatch):
+    import scripts.flow_wrapper as flow_wrapper
+
+    class FlowTrafficModel:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setitem(flow_wrapper.__dict__, "FlowTrafficModel", FlowTrafficModel)
+
+
+def test_trainval_argv_comes_from_trainval():
+    argv = build_train_argv([], TRAINVAL, train_script="train.py")
+    assert argv == [
+        "train.py",
+        "--config_name",
+        TRAINVAL.config_name,
+        "--name",
+        TRAINVAL.experiment_name,
+        "--output_dir",
+        TRAINVAL.output_dir,
+    ]
+    assert "--debug" not in argv
+    assert "--trainval" not in argv
+
+
+@pytest.mark.parametrize(
+    ("field", "flag", "value"),
+    [
+        ("experiment_name", "--name", "fm_other"),
+        ("output_dir", "--output_dir", "runs/other"),
+        ("config_name", "--config_name", "other_config"),
+    ],
+)
+def test_replacing_one_trainval_field_changes_only_that_argument(field, flag, value):
+    settings = replace(TRAINVAL, **{field: value})
+    argv = build_train_argv([], settings, train_script="train.py")
+    baseline = build_train_argv([], TRAINVAL, train_script="train.py")
+
+    assert argv[argv.index(flag) + 1] == value
+    for other in ("--name", "--output_dir", "--config_name"):
+        if other == flag:
+            continue
+        assert argv[argv.index(other) + 1] == baseline[baseline.index(other) + 1]
+    assert "--debug" not in argv
+
+
+def test_trainval_command_line_values_win():
+    argv = build_train_argv(
+        ["--name", "from_cli", "--output_dir=other/out", "--config_file", "cfg.json"],
+        TRAINVAL,
+        train_script="train.py",
+    )
+    assert argv[argv.index("--name") + 1] == "from_cli"
+    assert "--output_dir=other/out" in argv
+    assert TRAINVAL.output_dir not in argv
+    assert "--config_name" not in argv
+    assert argv[argv.index("--config_file") + 1] == "cfg.json"
+    assert "--debug" not in argv
+
+
+def test_trainval_flag_selects_trainval_and_leaves_mini_as_the_default():
+    args = ["--name", "kept", "--trainval", "--dataset_path", "somewhere"]
+    original = list(args)
+    stripped, settings = select_settings(args)
+    assert args == original
+    assert stripped == ["--name", "kept", "--dataset_path", "somewhere"]
+    assert settings is TRAINVAL
+    assert select_settings([])[1] is MINI_TRAIN
+
+
+def test_trainval_flag_launches_trainval_and_command_line_name_wins(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    fake_flow_class(monkeypatch)
+    registry = registry_of(stock_config())
+    seen = {}
+
+    def runner(argv):
+        seen["argv"] = argv
+        seen["config"] = registry.get_registered_experiment_config(TRAINVAL.config_name)
+
+    code = main(
+        argv=["--trainval", "--name", "from_cli"],
+        factory_module=factory_module(),
+        registry_module=registry,
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=runner,
+        train_script=script,
+    )
+
+    assert code == 0
+    assert "--trainval" not in seen["argv"]
+    assert "--debug" not in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--name") + 1] == "from_cli"
+    assert seen["argv"][seen["argv"].index("--output_dir") + 1] == TRAINVAL.output_dir
+    assert seen["argv"][seen["argv"].index("--config_name") + 1] == TRAINVAL.config_name
+    config = seen["config"]
+    assert config.train.trajdata_source_train == ["nusc_trainval-train"]
+    assert config.train.trajdata_source_valid == ["nusc_trainval-val"]
+    assert config.train.trajdata_data_dirs == {"nusc_trainval": TRAINVAL.data_dir}
+    assert config.train.training.num_steps == TRAINVAL.num_steps
+    assert config.train.logging.log_wandb is False
+    assert config.algo.name == TRAINVAL.algo_name
+    assert MINI_TRAIN.experiment_name == "fm_mini_smoke"
+
+
+def test_trainval_resume_uses_the_trainval_arguments(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    fake_flow_class(monkeypatch)
+    checkpoint = tmp_path / "last.ckpt"
+    checkpoint.write_bytes(b"checkpoint")
+    seen = {}
+
+    def runner(argv):
+        trainer = RecordingTrainer()
+        trainer.fit(model="model", datamodule="data")
+        seen["kwargs"] = trainer.kwargs
+        seen["argv"] = argv
+
+    code = main(
+        argv=["--trainval", "--resume", str(checkpoint)],
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=runner,
+        train_script=script,
+    )
+
+    assert code == 0
+    assert seen["kwargs"]["ckpt_path"] == str(checkpoint)
+    assert "--resume" not in seen["argv"]
+    assert "--trainval" not in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--name") + 1] == TRAINVAL.experiment_name
+    assert seen["argv"][seen["argv"].index("--output_dir") + 1] == TRAINVAL.output_dir
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--trainval", "--trainval"], ["--trainval=1"]],
+)
+def test_a_bad_trainval_flag_exits_before_the_runner(tmp_path, monkeypatch, capsys, argv):
+    script = stand_in(tmp_path, monkeypatch)
+    called = []
+    code = main(
+        argv=argv,
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=called.append,
+        train_script=script,
+    )
+    assert code == 1
+    assert called == []
+    assert capsys.readouterr().err
+
+
+def test_trainval_flag_rejects_a_second_settings_object(tmp_path, monkeypatch, capsys):
+    script = stand_in(tmp_path, monkeypatch)
+    called = []
+    code = main(
+        argv=["--trainval"],
+        settings=launch_settings(),
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=called.append,
+        train_script=script,
+    )
+    assert code == 1
+    assert called == []
+    assert "another settings object" in capsys.readouterr().err
+
+
+def test_trainval_launch_does_not_import_tbsim(tmp_path):
+    code = "\n".join(
+        [
+            "import sys",
+            "from pathlib import Path",
+            "from types import SimpleNamespace",
+            "directory = Path(sys.argv[1])",
+            "script = directory / 'train.py'",
+            "script.write_text('# stand-in\\n')",
+            "factory = SimpleNamespace(algo_factory=lambda config, shapes: None)",
+            "def get_config(name):",
+            "    return SimpleNamespace(",
+            "        train=SimpleNamespace(",
+            "            trajdata_source_train=['nusc_trainval-train'],",
+            "            trajdata_source_valid=['nusc_trainval-val'],",
+            "            trajdata_data_dirs={},",
+            "            trajdata_cache_location='cache',",
+            "            training=SimpleNamespace(batch_size=1, num_steps=1, num_data_workers=0),",
+            "            validation=SimpleNamespace(batch_size=1, num_data_workers=0, every_n_steps=500),",
+            "            rollout=SimpleNamespace(enabled=True),",
+            "            save=SimpleNamespace(every_n_steps=1),",
+            "            logging=SimpleNamespace(log_wandb=True),",
+            "        ),",
+            "        algo=SimpleNamespace(",
+            "            name='diffuser', horizon=1, future_num_frames=1,",
+            "            history_num_frames=1, history_num_frames_ego=1,",
+            "            history_num_frames_agents=1, step_time=0.1,",
+            "        ),",
+            "    )",
+            "registry = SimpleNamespace(get_registered_experiment_config=get_config)",
+            "class ModelCheckpoint:",
+            "    def __init__(self, *args, **kwargs):",
+            "        pass",
+            "class Trainer:",
+            "    def fit(self, *args, **kwargs):",
+            "        pass",
+            "import scripts.flow_wrapper as flow_wrapper",
+            "class FlowTrafficModel:",
+            "    def __init__(self, **kwargs):",
+            "        pass",
+            "flow_wrapper.FlowTrafficModel = FlowTrafficModel",
+            "from scripts.run_fm_train import TRAINVAL, main",
+            "seen = {}",
+            "def runner(argv):",
+            "    seen['argv'] = argv",
+            "    config = registry.get_registered_experiment_config(TRAINVAL.config_name)",
+            "    seen['train'] = list(config.train.trajdata_source_train)",
+            "    seen['valid'] = list(config.train.trajdata_source_valid)",
+            "    seen['steps'] = config.train.training.num_steps",
+            "    seen['wandb'] = config.train.logging.log_wandb",
+            "status = main(",
+            "    argv=['--trainval', '--dataset_path', 'ignored'],",
+            "    factory_module=factory,",
+            "    registry_module=registry,",
+            "    callbacks_module=SimpleNamespace(ModelCheckpoint=ModelCheckpoint),",
+            "    trainer_module=SimpleNamespace(Trainer=Trainer),",
+            "    runner=runner,",
+            "    train_script=script,",
+            ")",
+            "if status != 0:",
+            "    raise SystemExit(status)",
+            "argv = seen['argv']",
+            "if '--trainval' in argv or '--debug' in argv:",
+            "    raise SystemExit('flag leaked')",
+            "if argv[argv.index('--name') + 1] != TRAINVAL.experiment_name:",
+            "    raise SystemExit('name')",
+            "if argv[argv.index('--output_dir') + 1] != TRAINVAL.output_dir:",
+            "    raise SystemExit('output')",
+            "if argv[argv.index('--config_name') + 1] != TRAINVAL.config_name:",
+            "    raise SystemExit('config')",
+            "if argv[argv.index('--dataset_path') + 1] != 'ignored':",
+            "    raise SystemExit('dataset')",
+            "if seen['train'] != ['nusc_trainval-train'] or seen['valid'] != ['nusc_trainval-val']:",
+            "    raise SystemExit('splits')",
+            "if seen['steps'] != TRAINVAL.num_steps or seen['wandb'] is not False:",
+            "    raise SystemExit('training')",
+            "raise SystemExit(1 if 'tbsim' in sys.modules else 0)",
+        ]
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    completed = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr + completed.stdout

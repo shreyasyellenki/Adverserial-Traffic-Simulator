@@ -1,8 +1,10 @@
-# Flow Matching mini training and closed-loop handoff
+# Flow Matching training handoff
+
+This file is the source for both training jobs: the mini smoke run, the trainval run, every settings field, and how to resume. Change a run by editing the field named below in `scripts/run_fm_train.py`. Do not edit `third_party/`.
 
 Jiachen ran and verified the 300-step Flow Matching training on nuScenes mini. He added `--flow` to the existing guidance runner and used the final mini checkpoint to test the IDM ego, ego-path guidance, and scoring on `scene-0916`.
 
-Use the mini annotations and maps for the runs below. Formal trainval training is a separate job. This file is the handoff for both: the mini command, the trainval settings, the checkpoint interval, and how to resume.
+Use the mini annotations and maps for the smoke run. The trainval job is the only place that rule is lifted, and only for annotations and maps.
 
 ## Where to run it
 
@@ -18,23 +20,47 @@ If `scripts/flow_wrapper.py` is not importable, the launcher prints that module 
 
 ## What the launcher changes
 
-The registered `trajdata_nusc_diff` config still names `nusc_trainval-train` and `nusc_trainval-val`. The launcher clones that config and overwrites the clone. Do not pass `--dataset_path`. That flag does not select the mini split.
+The registered `trajdata_nusc_diff` config still names `nusc_trainval-train` and `nusc_trainval-val`. The launcher clones that config and overwrites the clone. Do not pass `--dataset_path`. That flag is forwarded to CTG and only sets `train.dataset_path`. It does not select the split.
 
-For this smoke run the clone uses:
+## Run parameters
 
-- train and valid splits: `nusc_mini`
-- data directory: `data/nuscenes`
-- cache: `data/cache`
-- horizon 52, history 30 frames, step time 0.1
-- 300 steps, batch size 4, one data worker for training and validation
-- rollout off
-- algorithm name `flow`
+`MINI_TRAIN` is the smoke run. `TRAINVAL` is the cluster run. Both objects are in `scripts/run_fm_train.py`. Edit one field there. A command-line value wins only for the launch fields: `--name`, `--output_dir`, `--config_name`, and `--config_file`. `--debug` and `--resume` are flags. `--trainval` selects `TRAINVAL`. Without that flag the command uses `MINI_TRAIN`.
 
-The scene-editor edit in `CTG_run.md` is not part of this command. Run from the repository root so `data/nuscenes` and `data/cache` resolve. The first launch builds the trajdata cache and will spend time on the maps before the first step.
+`horizon` is also written to `future_num_frames`. `history_num_frames` is also written to the ego and neighbor history lengths. `batch_size` and `num_data_workers` are written to both the training and validation loaders. `valid_sources` left unset repeats `train_sources`. The data-directory key is the split name before the first hyphen, so `nusc_trainval-train` and `nusc_trainval-val` share the key `nusc_trainval`.
 
-The fixed checkpoint for this smoke run is every 300 steps, because `save_every_n_steps` is unset and the interval then follows `num_steps`. It also writes `last.ckpt`. `--debug` does not change that callback.
+`save_every_n_steps` left unset uses `num_steps`. A set interval has to be shorter than `num_steps`. On the trainval job it also has to be longer than the registered validation interval of 500, or CTG will not save the best validation checkpoint.
 
-## Command
+The launcher does not change the map encoder, the Adam learning rate, the EMA decay, the EMA start step of 4000, the validation interval of 500, or the datamodule class. Those stay on the registered config. The 300-step smoke run stops before EMA moves. The 5000-step trainval cap passes that start, so the EMA weights move on that job.
+
+| Field | `MINI_TRAIN` | `TRAINVAL` | What changing it does |
+| --- | --- | --- | --- |
+| `train_sources` | `nusc_mini` | `nusc_trainval-train` | Training split |
+| `valid_sources` | unset, so validation repeats training | `nusc_trainval-val` | Validation split |
+| `data_dir` | `data/nuscenes` | `data/nuscenes-trainval` | Directory stored for every split key |
+| `cache_location` | `data/cache` | `data/cache` | Trajdata cache |
+| `horizon` | 52 | 52 | Horizon and `future_num_frames` |
+| `history_num_frames` | 30 | 30 | History, ego history, and neighbor history |
+| `step_time` | 0.1 | 0.1 | Dataset step time |
+| `num_steps` | 300 | 5000 | Step cap. Keep the trainval value under 70,000 until the group changes this field. |
+| `save_every_n_steps` | unset, so every 300 steps | 1000 | Fixed checkpoint interval and `train.save.every_n_steps` |
+| `batch_size` | 4 | 4 | Training and validation batch size |
+| `num_data_workers` | 1 | 1 | Training and validation workers |
+| `rollout_enabled` | off | off | Closed-loop rollout during training |
+| `algo_name` | `flow` | `flow` | Name that makes the factory build the flow wrapper |
+| `wrapper_module` | `scripts.flow_wrapper` | `scripts.flow_wrapper` | Module that has to define the wrapper class |
+| `wrapper_class` | `FlowTrafficModel` | `FlowTrafficModel` | Class the factory builds |
+| `config_name` | `trajdata_nusc_diff` | `trajdata_nusc_diff` | Registered experiment. `--config_name` or `--config_file` replaces it. |
+| `experiment_name` | `fm_mini_smoke` | `fm_trainval` | Run name. `--name` replaces it. |
+| `output_dir` | `runs/fm_mini` | `runs/fm_trainval` | Output root. `--output_dir` replaces it. |
+| `debug` | off | off | The smoke command passes `--debug`. Do not pass it on the trainval job. |
+| `log_wandb` | on | off | Written onto the clone. The smoke command still passes `--debug`, which suppresses wandb. |
+| `resume_from` | unset | unset | Checkpoint file. `--resume` replaces it. |
+
+The scene-editor edit in `CTG_run.md` is not part of either training command. Run from the repository root so the data directory and `data/cache` resolve. The first launch builds the trajdata cache and will spend time on the maps before the first step.
+
+The fixed checkpoint for the smoke run is every 300 steps, because `save_every_n_steps` is unset and the interval then follows `num_steps`. It also writes `last.ckpt`. `--debug` does not change that callback. `--debug` does set the config save interval to 10 and validation to every 5 steps, and it does not write the terminal log. Keep the smoke-run stdout.
+
+## Mini command
 
 ```bash
 python -m pip install 'imageio==2.37.0'
@@ -140,11 +166,9 @@ results in each subfolder.
 
 CTG's trainer hardcodes one checkpoint callback at 10,000 steps and does not keep a last file. That interval is past both the 300-step mini run and the 5,000-step trainval cap, so the job would finish with nothing to resume. `scripts/run_fm_train.py` patches that callback before `train.py` loads. The patch applies only to the callback named `iter{step}`. Validation and rollout callbacks stay as CTG wrote them.
 
-The interval is `save_every_n_steps` on the settings object. Leave it unset and the interval is `num_steps`. A value that is set has to be shorter than `num_steps`. Files go in that run's `checkpoints/` directory: `iter{step}.ckpt` on the interval, and `last.ckpt` at the end.
+The interval is the `save_every_n_steps` row in the table above. Leave it unset and the interval is `num_steps`. Files go in that run's `checkpoints/` directory: `iter{step}.ckpt` on the interval, and `last.ckpt` at the end. Do not pass `--debug` on the trainval job. Debug rewrites the config save interval to 10 and does not write the terminal log. `TRAINVAL` already turns wandb off.
 
-`TRAINVAL.save_every_n_steps` is 1000. `TRAINVAL.num_steps` is 5000. 1000 is also longer than the registered validation interval of 500, which CTG requires before it will save the best validation checkpoint. Change the interval by replacing that one field. Do not pass `--debug` on the trainval job. Debug rewrites the config save interval to 10 and does not write the terminal log. `TRAINVAL` already turns wandb off.
-
-Resume from a checkpoint file:
+Resume a mini run from a checkpoint file:
 
 ```bash
 python -m scripts.run_fm_train --resume path/to/checkpoints/last.ckpt
@@ -152,8 +176,24 @@ python -m scripts.run_fm_train --resume path/to/checkpoints/last.ckpt
 
 `--resume` belongs to the launcher. It is removed before CTG parses arguments, and Lightning receives the file as `ckpt_path` on `Trainer.fit`. A path on the command line wins over `resume_from` on the settings object. A missing file or a directory stops the launch before training starts. Omit `--resume` to start a new run.
 
-The command above still uses the mini settings. `TRAINVAL` is a separate settings object in `scripts/run_fm_train.py`. Resuming a trainval checkpoint with the mini command would train on `nusc_mini` for 300 steps. Use the trainval launch command, with the same `--resume`, when that command is added below.
+That command still uses the mini settings. A trainval checkpoint has to be resumed with `--trainval` as well, or the job trains on `nusc_mini` for 300 steps.
 
 ## Next AWS run
 
-`TRAINVAL` trains on `nusc_trainval-train` and validates on `nusc_trainval-val`. The data directory is `data/nuscenes-trainval`. The step cap is `TRAINVAL.num_steps`, currently 5000, which is under the released checkpoint's 70,000 iterations. Change that one field when the group picks a different limit. The checkpoint interval and `--resume` are in the section above. The command that launches `TRAINVAL` instead of the mini settings still needs to be added here. Once that command and the limit are settled, Jiachen can run training on AWS. With that checkpoint, check the guidance scale on a small set of scenes before running the full comparison.
+Put the trainval annotations and maps in the `data_dir` from the table, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Do not pass `--dataset_path` to select the split, and do not pass `--debug`.
+
+The step cap is `TRAINVAL.num_steps` in the table, currently 5000, which is under the released checkpoint's 70,000 iterations. Change that one field when the group picks a different limit. The checkpoint interval is the `save_every_n_steps` row, currently 1000. Install `imageio==2.37.0` in the GPU environment first, the same as the mini command, because CTG imports it when the trainer loads. Run from the repository root:
+
+```bash
+python -m scripts.run_fm_train --trainval
+```
+
+`--trainval` selects `TRAINVAL` and is removed before CTG sees the arguments. The run directory is `runs/fm_trainval/fm_trainval/`. A command-line `--name`, `--output_dir`, or `--config_name` replaces the matching `TRAINVAL` field and leaves the others in place. Use a fresh `--name` on a rerun to avoid the overwrite prompt.
+
+Continue that same job from its last checkpoint:
+
+```bash
+python -m scripts.run_fm_train --trainval --resume runs/fm_trainval/fm_trainval/run0/checkpoints/last.ckpt
+```
+
+Once the group settles the step cap, Jiachen can run this on AWS. With that checkpoint, check the guidance scale on a small set of scenes before running the full comparison.

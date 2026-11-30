@@ -41,17 +41,17 @@ Guidance calls the existing `EgoPathDistance` on the clean action estimate after
 - **Jiachen** implemented the training pair, loss, Euler sampler, and guidance correction in `scripts/flow_matching.py`. `make_training_pair(x0, x1, t)` returns `(x_t, target_velocity)`. Pass the model output and target to `flow_loss(predicted_velocity, target_velocity)`. The sampler `sample_euler(x0, velocity_fn, num_steps)` takes normalized acceleration and yaw-rate sequences. The callback `velocity_fn(x, t)` receives one flow time per batch row as a `[batch]` tensor and returns a tensor with the same shape as `x`. Flow time runs from 0 to 1.
 - For guided sampling, the callback can call `guided_velocity(x, t, velocity_fn, cost_fn, weight, frozen_mask)`, where the inner `velocity_fn` predicts the base velocity. `cost_fn` decodes the estimated clean actions with CTG dynamics and returns a differentiable scalar. Pass a boolean `[batch]` mask on the same device as the actions to skip the correction for ego or stationary rows.
 - **Nikhil** added the CTG wrapper, `FlowTrafficModel` in `scripts/flow_wrapper.py`, constructed as `FlowTrafficModel(algo_config, modality_shapes, registered_name)`. It is `DiffuserTrafficModel` with the policy's loss and sampler swapped, so CTG's batch path, conditioning dropout, EMA, validation, and `get_action` are unchanged and the state dict has the diffuser's keys. Each network call rolls the scaled actions through CTG's unicycle dynamics into the six-channel state the unet was built for, and the output is a velocity over acceleration and yaw rate. Sampling returns the same positions and yaws as the diffuser. Stationary rows (`current_speed`) are held at zero action and get no guidance. Guidance reads the guidance configs CTG already uses, including `ego_path_distance`, summed over the guided rows rather than averaged. `algo_config.flow_num_steps` (default 10) and `algo_config.flow_guidance_scale` (default 1.0) set the sampler, or call `set_flow_sampling` on a loaded model. Classifier-free guidance is not supported.
-- **Shreyas** wrote the training launcher and the nuScenes mini config in `scripts/run_fm_train.py`. `MINI_TRAIN` defines the smoke run. It clones the registered `trajdata_nusc_diff` config, points both splits at `nusc_mini`, and registers the algorithm name `flow` before `train.py` loads.
+- **Shreyas** wrote the training launcher in `scripts/run_fm_train.py`. `MINI_TRAIN` is the smoke run and `TRAINVAL` is the cluster run. The launcher clones `trajdata_nusc_diff`, applies the selected object, and registers the algorithm name `flow` before `train.py` loads. Every field, the current values, and the commands are in [FM_run.md](FM_run.md).
 - **Jiachen** ran the mini training on AWS, checked loss on a fixed batch and finite trajectory samples, and saved the final weights. He added `--flow` to `scripts/run_ctg_guidance.py`, ran the 100-step IDM and ego-path guidance check, and scored the output with the existing tools.
 
 ## Training
 
-`third_party/CTG/scripts/train.py` builds the data module and a Lightning module from `algo_factory`. `scripts/run_fm_train.py` wraps that factory and the config registry, then runs the existing trainer. The wrapper subclasses `DiffuserTrafficModel`, so it runs that class's `training_step` batch path (agent-centric conversion, conditioning dropout) and swaps only the loss. Match the registered `trajdata_nusc_diff` settings that define the comparison: horizon 52, history 30, dt 0.1, map encoder, Adam learning rate, and EMA. Eval already reads `ema_policy`, so keep EMA. The smoke run is 300 steps, so EMA, which starts at step 4000, will not have moved.
+`third_party/CTG/scripts/train.py` builds the data module and a Lightning module from `algo_factory`. `scripts/run_fm_train.py` wraps that factory and the config registry, then runs the existing trainer. The wrapper subclasses `DiffuserTrafficModel`, so it runs that class's `training_step` batch path (agent-centric conversion, conditioning dropout) and swaps only the loss. Match the registered `trajdata_nusc_diff` settings that define the comparison: horizon 52, history 30, dt 0.1, map encoder, Adam learning rate, and EMA. Eval already reads `ema_policy`, so keep EMA. The smoke run stops before EMA starts at step 4000. The trainval cap passes that start. The field values are in [FM_run.md](FM_run.md).
 
 Two data settings, one architecture:
 
-- Smoke job: wired. `nusc_mini` and the existing `data/nuscenes` cache, a few hundred steps, rollout off. Read `FM_run.md`.
-- Comparison job: settings object is `TRAINVAL`. Read `FM_run.md` for the step cap, the 1,000-step checkpoint interval, and `--resume`. The launch command is not written yet. nuScenes trainval annotations and maps only, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Cap the first run well under the released checkpoint's 70k iterations, and stop if validation loss diverges. The 70k-iteration CTG budget is not assumed.
+- Smoke job: wired. Read `FM_run.md`.
+- Comparison job: `python -m scripts.run_fm_train --trainval`. Read `FM_run.md` for every parameter, the checkpoint interval, and `--resume`. nuScenes trainval annotations and maps only, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Cap the first run well under the released checkpoint's 70k iterations, and stop if validation loss diverges. The 70k-iteration CTG budget is not assumed.
 
 ## Closed-loop comparison
 
@@ -64,12 +64,11 @@ logs actual network calls and elapsed time for each scene.
 
 The diffusion numbers already measured stay the other column: failure, box collision, disk off-road, realism deviation, ego collisions, near misses, and minimum TTC. The claim to test is the proposal's: flow matching is faster, and realism drops faster as the weight grows because there are fewer repair steps.
 
-`FM_run.md` has the mini training and closed-loop commands and the Mac limits.
-The trainval training command still needs to be added.
+[FM_run.md](FM_run.md) is the source for both commands, every settings field, and the Mac limits.
 
 ## Tests on the Mac
 
-Launcher tests, all without importing CTG: `tests/test_fm_train_config.py` checks the mini override, `tests/test_fm_factory.py` checks that the name `flow` builds the wrapper and that a missing `scripts/flow_wrapper.py` stops with that module name, and `tests/test_fm_launcher.py` checks that both patches are installed before `train.py` would load and that a missing wrapper never starts training.
+Launcher tests, all without importing CTG: `tests/test_fm_train_config.py` checks the mini override, `tests/test_fm_trainval.py` checks the separate splits, the checkpoint interval, resume, and `--trainval`, `tests/test_fm_factory.py` checks that the name `flow` builds the wrapper and that a missing `scripts/flow_wrapper.py` stops with that module name, and `tests/test_fm_launcher.py` checks that the patches are installed before `train.py` would load and that a missing wrapper never starts training.
 
 `tests/test_flow_matching.py` covers the interpolant, loss, Euler step, and guidance correction. `tests/test_flow_wrapper.py` covers the wrapper's CTG-free parts: the flow-time mapping, the masked loss, the sampling loop with a zero velocity, held stationary rows, and the summed guidance cost. `FlowTrafficModel` itself needs CTG, so its test is skipped on the Mac.
 
@@ -83,5 +82,5 @@ The ego-path cost does not require the adversary to arrive when the ego does, wh
 2. **Done.** Add `scripts/flow_wrapper.py` so sampling returns the same positions and yaws as the diffuser. The launcher already calls this class.
 3. **Done.** Run the 300-step mini training and record the fixed-batch and finite-sample checks in `FM_run.md`.
 4. **Done.** Connect the Flow Matching checkpoint to the existing closed-loop runner and verify the IDM, guidance, timing, and scoring path on one mini scene.
-5. The trainval settings, checkpoint interval, and resume path are in the launcher. Read `FM_run.md`. Add the launch command, and agree on a step or GPU-hour limit before launching the comparison training on AWS.
+5. **Done in the launcher.** `python -m scripts.run_fm_train --trainval` uses separate splits, the checkpoint interval, and `--resume`. The parameters are in [FM_run.md](FM_run.md). Agree on a step or GPU-hour limit before launching the comparison training on AWS.
 6. Use the trainval checkpoint to check the guidance scale on a few scenes, then run the full comparison. Use the same GPU type for the timing comparison with CTG.

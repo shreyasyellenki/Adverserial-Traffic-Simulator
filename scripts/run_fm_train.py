@@ -25,7 +25,8 @@ experiment config through ``apply_mini_overrides`` before it runs
 ``output_dir``, and ``debug`` are the launch values. A command-line
 ``--config_name``, ``--config_file``, ``--name``, ``--output_dir``, or
 ``--debug`` replaces the matching default. ``--resume`` replaces
-``resume_from``.
+``resume_from``. ``--trainval`` selects ``TRAINVAL`` instead of
+``MINI_TRAIN`` and is removed before ``train.py`` sees the arguments.
 
 This module does not import CTG. The CTG factory and registry are imported
 only when a launch does not pass those modules in.
@@ -415,6 +416,25 @@ def install_resume(trainer_module=None, resume_from=None):
     return restore
 
 
+def select_settings(user_args, settings=None):
+    """Return ``user_args`` without ``--trainval``, and the settings to launch.
+
+    The flag selects ``TRAINVAL``. Without it, an omitted settings object is
+    ``MINI_TRAIN``. ``train.py`` rejects unknown arguments, so the flag is
+    removed here. It does not take a value.
+    """
+    if settings is not None and not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    args = list(user_args)
+    if _pop_switch(args, "--trainval"):
+        if settings is not None:
+            raise ValueError("--trainval cannot be combined with another settings object")
+        return args, TRAINVAL
+    if settings is None:
+        settings = MINI_TRAIN
+    return args, settings
+
+
 def take_resume(user_args, settings):
     """Return ``user_args`` without ``--resume``, and the checkpoint path.
 
@@ -521,9 +541,7 @@ def main(
     returns 1 before the runner. Pass ``runner`` to receive the argument
     vector instead of executing ``train.py``.
     """
-    if settings is None:
-        settings = MINI_TRAIN
-    if not isinstance(settings, MiniTrainSettings):
+    if settings is not None and not isinstance(settings, MiniTrainSettings):
         raise TypeError("settings must be MiniTrainSettings")
     user_args = list(sys.argv[1:] if argv is None else argv)
     script = TRAIN_SCRIPT if train_script is None else Path(train_script)
@@ -534,6 +552,7 @@ def main(
         )
         return 1
     try:
+        user_args, settings = select_settings(user_args, settings)
         user_args, resume_from = take_resume(user_args, settings)
         train_argv = build_train_argv(user_args, settings, script)
     except ValueError as exc:
@@ -573,6 +592,24 @@ def main(
         if restore_factory is not None:
             restore_factory()
     return 0
+
+
+def _pop_switch(args, flag):
+    prefix = flag + "="
+    found = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == flag:
+            if found:
+                raise ValueError(f"{flag} can be set once")
+            del args[index]
+            found = True
+            continue
+        if arg.startswith(prefix):
+            raise ValueError(f"{flag} does not take a value")
+        index += 1
+    return found
 
 
 def _pop_flag(args, flag):
