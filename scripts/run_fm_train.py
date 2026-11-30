@@ -10,8 +10,12 @@ trainval and stores the dataset root outside ``trajdata_data_dirs``, so
 runs. The class named by ``wrapper_class`` in ``wrapper_module`` is built when
 the config's algorithm name matches ``algo_name``. That class has to accept
 ``algo_config``, ``modality_shapes``, and ``registered_name``.
+``install_checkpoint_interval`` patches ``ModelCheckpoint`` before
+``train.py`` loads. CTG's fixed callback is hardcoded at
+``FIXED_CHECKPOINT_INTERVAL`` steps and does not keep a last file. The patch
+points that callback at ``checkpoint_every`` and sets ``save_last``.
 
-``main`` loads the wrapper, installs that patch, and points the registered
+``main`` loads the wrapper, installs those patches, and points the registered
 experiment config through ``apply_mini_overrides`` before it runs
 ``third_party/CTG/scripts/train.py``. ``config_name``, ``experiment_name``,
 ``output_dir``, and ``debug`` are the launch values. A command-line
@@ -33,6 +37,9 @@ REGISTRY_MODULE = "tbsim.configs.registry"
 TRAIN_SCRIPT = (
     Path(__file__).resolve().parents[1] / "third_party" / "CTG" / "scripts" / "train.py"
 )
+# The fixed callback in CTG's train.py. Other checkpoints already read the config.
+FIXED_CHECKPOINT_INTERVAL = 10000
+FIXED_CHECKPOINT_FILENAME = "iter{step}"
 _MISSING = object()
 
 
@@ -83,7 +90,8 @@ class MiniTrainSettings:
     ``future_num_frames``. ``history_num_frames`` is also written to the ego
     and neighbor history lengths. A checkpoint is saved every
     ``save_every_n_steps`` steps, or every ``num_steps`` when that field is
-    left unset. ``train_sources`` names the trajdata training splits.
+    left unset. A set interval has to be shorter than ``num_steps``.
+    ``train_sources`` names the trajdata training splits.
     ``valid_sources`` names the validation splits when it is set, and
     otherwise repeats ``train_sources``. The dataset-directory key is the
     split name before the first hyphen, which is how trajdata names
@@ -145,6 +153,8 @@ class MiniTrainSettings:
             raise TypeError("log_wandb must be a bool")
         if self.save_every_n_steps is not None:
             _positive_int("save_every_n_steps", self.save_every_n_steps)
+            if self.save_every_n_steps >= self.num_steps:
+                raise ValueError("save_every_n_steps must be shorter than num_steps")
 
     @property
     def checkpoint_every(self):
@@ -168,6 +178,8 @@ MINI_TRAIN = MiniTrainSettings()
 
 # The step cap is this object's num_steps. Keep it under the released
 # checkpoint's 70,000 iterations until the group raises that one field.
+# save_every_n_steps is the checkpoint interval. Keep it shorter than the
+# step cap and longer than the registered validation interval of 500.
 TRAINVAL = MiniTrainSettings(
     train_sources=("nusc_trainval-train",),
     valid_sources=("nusc_trainval-val",),
@@ -176,6 +188,7 @@ TRAINVAL = MiniTrainSettings(
     history_num_frames=30,
     step_time=0.1,
     num_steps=5000,
+    save_every_n_steps=1000,
     rollout_enabled=False,
     debug=False,
     log_wandb=False,
@@ -311,6 +324,52 @@ def _wrapper_itself_missing(exc, module_name):
     return missing == module_name or module_name.startswith(missing + ".")
 
 
+def install_checkpoint_interval(callbacks_module=None, settings=None):
+    """Point CTG's fixed checkpoint callback at ``settings.checkpoint_every``.
+
+    ``train.py`` constructs that callback with ``every_n_train_steps`` of
+    ``FIXED_CHECKPOINT_INTERVAL`` and the filename ``iter{step}``. This
+    replaces that interval, sets ``save_last``, and leaves every other
+    ``ModelCheckpoint`` call unchanged. Installing again replaces the
+    previous patch instead of stacking. Pass ``callbacks_module`` in tests.
+    The default imports Lightning, so call this before ``train.py`` runs and
+    do not call it at import time.
+    """
+    if settings is None:
+        settings = MINI_TRAIN
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    if callbacks_module is None:
+        import pytorch_lightning as pl
+
+        callbacks_module = pl.callbacks
+
+    current = callbacks_module.ModelCheckpoint
+    original = getattr(current, "__wrapped_checkpoint__", current)
+
+    def ModelCheckpoint(*args, **kwargs):
+        if _is_fixed_checkpoint(kwargs):
+            kwargs = dict(kwargs)
+            kwargs["every_n_train_steps"] = settings.checkpoint_every
+            kwargs["save_last"] = True
+        return original(*args, **kwargs)
+
+    ModelCheckpoint.__wrapped_checkpoint__ = original
+    callbacks_module.ModelCheckpoint = ModelCheckpoint
+
+    def restore():
+        callbacks_module.ModelCheckpoint = original
+
+    return restore
+
+
+def _is_fixed_checkpoint(kwargs):
+    return (
+        kwargs.get("filename") == FIXED_CHECKPOINT_FILENAME
+        and kwargs.get("every_n_train_steps") == FIXED_CHECKPOINT_INTERVAL
+    )
+
+
 def install_config_override(registry_module=None, settings=None):
     """Return registered configs with the mini settings applied.
 
@@ -383,13 +442,14 @@ def main(
     settings=None,
     factory_module=None,
     registry_module=None,
+    callbacks_module=None,
     runner=None,
     train_script=None,
 ):
     """Launch one smoke training run.
 
     ``argv`` is the list of arguments after this script's name. The wrapper
-    is loaded before either patch, and both patches are installed before the
+    is loaded before the patches, and the patches are installed before the
     training script is loaded. A missing wrapper prints its message and
     returns 1 without starting training. Pass ``runner`` to receive the
     argument vector instead of executing ``train.py``.
@@ -414,10 +474,12 @@ def main(
 
     restore_factory = None
     restore_registry = None
+    restore_checkpoints = None
     try:
         load_wrapper(settings)
         restore_factory = install_flow_factory(factory_module, settings)
         restore_registry = install_config_override(registry_module, settings)
+        restore_checkpoints = install_checkpoint_interval(callbacks_module, settings)
         if runner is None:
             run_train_script(train_argv)
         else:
@@ -426,6 +488,8 @@ def main(
         print(exc, file=sys.stderr)
         return 1
     finally:
+        if restore_checkpoints is not None:
+            restore_checkpoints()
         if restore_registry is not None:
             restore_registry()
         if restore_factory is not None:
