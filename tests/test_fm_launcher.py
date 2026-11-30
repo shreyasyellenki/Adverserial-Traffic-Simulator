@@ -591,6 +591,7 @@ def test_launch_does_not_import_tbsim(tmp_path):
             "            validation=SimpleNamespace(batch_size=1, num_data_workers=0),",
             "            rollout=SimpleNamespace(enabled=True),",
             "            save=SimpleNamespace(every_n_steps=1),",
+            "            logging=SimpleNamespace(log_wandb=True),",
             "        ),",
             "        algo=SimpleNamespace(",
             "            name='diffuser', horizon=1, future_num_frames=1,",

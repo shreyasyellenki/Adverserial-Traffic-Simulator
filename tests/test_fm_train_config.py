@@ -44,6 +44,7 @@ def stock_config():
             ),
             rollout=SimpleNamespace(enabled=True, every_n_steps=10000),
             save=SimpleNamespace(every_n_steps=10000),
+            logging=SimpleNamespace(log_wandb=True, log_tb=False),
         ),
         algo=SimpleNamespace(
             name="diffuser",
@@ -95,6 +96,7 @@ def test_default_settings_match_the_mini_scene_editor_layout():
     assert MINI_TRAIN.experiment_name == "fm_mini_smoke"
     assert MINI_TRAIN.output_dir == "runs/fm_mini"
     assert MINI_TRAIN.debug is False
+    assert MINI_TRAIN.log_wandb is True
     assert MINI_TRAIN.data_dirs == {"nusc_mini": "data/nuscenes"}
 
 

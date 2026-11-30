@@ -138,6 +138,9 @@ results in each subfolder.
 
 The team needs a trainval training configuration with separate training and
 validation splits, resumable checkpoints, and an agreed step or GPU-hour
-limit for the first run. Once the configuration and limit are ready, Jiachen
-can run training on AWS. With that checkpoint, check the guidance scale on a
-small set of scenes before running the full comparison.
+limit for the first run. The step cap is `TRAINVAL.num_steps` in
+`scripts/run_fm_train.py`, currently 5000, which is under the released
+checkpoint's 70,000 iterations. Change that one field when the group picks a
+different limit. Once the configuration and limit are ready, Jiachen can run
+training on AWS. With that checkpoint, check the guidance scale on a small
+set of scenes before running the full comparison.

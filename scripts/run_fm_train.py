@@ -91,7 +91,8 @@ class MiniTrainSettings:
     ``wrapper_class`` name the flow model the factory builds for ``algo_name``.
     ``config_name`` is the registered CTG experiment. ``experiment_name`` and
     ``output_dir`` are the smoke-run directory. ``debug`` adds ``--debug``
-    when the command line does not already pass it.
+    when the command line does not already pass it. ``log_wandb`` is written
+    onto the cloned training config.
     """
 
     train_sources: Tuple[str, ...] = ("nusc_mini",)
@@ -112,6 +113,7 @@ class MiniTrainSettings:
     experiment_name: str = "fm_mini_smoke"
     output_dir: str = "runs/fm_mini"
     debug: bool = False
+    log_wandb: bool = True
     save_every_n_steps: Optional[int] = None
 
     def __post_init__(self):
@@ -139,6 +141,8 @@ class MiniTrainSettings:
             raise TypeError("rollout_enabled must be a bool")
         if not isinstance(self.debug, bool):
             raise TypeError("debug must be a bool")
+        if not isinstance(self.log_wandb, bool):
+            raise TypeError("log_wandb must be a bool")
         if self.save_every_n_steps is not None:
             _positive_int("save_every_n_steps", self.save_every_n_steps)
 
@@ -161,6 +165,23 @@ class MiniTrainSettings:
 
 
 MINI_TRAIN = MiniTrainSettings()
+
+# The step cap is this object's num_steps. Keep it under the released
+# checkpoint's 70,000 iterations until the group raises that one field.
+TRAINVAL = MiniTrainSettings(
+    train_sources=("nusc_trainval-train",),
+    valid_sources=("nusc_trainval-val",),
+    data_dir="data/nuscenes-trainval",
+    horizon=52,
+    history_num_frames=30,
+    step_time=0.1,
+    num_steps=5000,
+    rollout_enabled=False,
+    debug=False,
+    log_wandb=False,
+    experiment_name="fm_trainval",
+    output_dir="runs/fm_trainval",
+)
 
 
 def apply_mini_overrides(config, settings=None):
@@ -188,6 +209,7 @@ def apply_mini_overrides(config, settings=None):
     train.validation.num_data_workers = settings.num_data_workers
     train.rollout.enabled = settings.rollout_enabled
     train.save.every_n_steps = settings.checkpoint_every
+    train.logging.log_wandb = settings.log_wandb
 
     algo.name = settings.algo_name
     algo.horizon = settings.horizon
