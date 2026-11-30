@@ -24,7 +24,9 @@ from scripts.run_fm_train import (  # noqa: E402
     apply_mini_overrides,
     build_train_argv,
     install_checkpoint_interval,
+    install_resume,
     main,
+    take_resume,
 )
 from tests.test_fm_train_config import stock_config  # noqa: E402
 
@@ -378,3 +380,265 @@ def test_a_failed_launch_restores_the_checkpoint_callback(tmp_path, monkeypatch)
     assert callbacks.ModelCheckpoint is RecordingCheckpoint
     assert factory.algo_factory is original_factory
     assert registry.get_registered_experiment_config is original_registry
+
+
+def stand_in(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(tmp_path))
+    package = tmp_path / "flow_probe_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "wrapper.py").write_text(
+        "class FlowTrafficModel:\n    def __init__(self, **kwargs):\n        pass\n"
+    )
+    script = tmp_path / "train.py"
+    script.write_text("# stand-in\n")
+    return script
+
+
+def launch_settings(**changes):
+    return replace(
+        MINI_TRAIN,
+        wrapper_module="flow_probe_pkg.wrapper",
+        num_steps=40,
+        save_every_n_steps=25,
+        **changes,
+    )
+
+
+class RecordingTrainer:
+    def fit(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = dict(kwargs)
+
+
+def test_resume_flag_is_removed_and_the_settings_path_is_kept():
+    args = ["--resume", "runs/fm_trainval/last.ckpt", "--name", "kept"]
+    original = list(args)
+    stripped, path = take_resume(args, MINI_TRAIN)
+
+    assert args == original
+    assert stripped == ["--name", "kept"]
+    assert path == "runs/fm_trainval/last.ckpt"
+    assert take_resume(["--name", "kept"], MINI_TRAIN) == (["--name", "kept"], None)
+    settings = replace(MINI_TRAIN, resume_from="runs/fm_trainval/last.ckpt")
+    assert take_resume(["--resume=other.ckpt"], settings)[1] == "other.ckpt"
+    assert TRAINVAL.resume_from is None
+
+
+def test_a_launch_without_resume_does_not_pass_ckpt_path(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    seen = {}
+
+    def runner(argv):
+        trainer = RecordingTrainer()
+        trainer.fit(model="model", datamodule="data")
+        seen["kwargs"] = trainer.kwargs
+        seen["argv"] = argv
+
+    code = main(
+        argv=["--dataset_path", "somewhere"],
+        settings=replace(TRAINVAL, wrapper_module="flow_probe_pkg.wrapper"),
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=runner,
+        train_script=script,
+    )
+
+    assert code == 0
+    assert seen["kwargs"] == {"model": "model", "datamodule": "data"}
+    assert "ckpt_path" not in seen["kwargs"]
+    assert "--resume" not in seen["argv"]
+    assert "--debug" not in seen["argv"]
+
+
+def test_a_real_checkpoint_is_passed_to_fit(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    checkpoint = tmp_path / "last.ckpt"
+    checkpoint.write_bytes(b"checkpoint")
+    other = tmp_path / "other.ckpt"
+    other.write_bytes(b"other")
+    seen = {}
+
+    def runner(argv):
+        trainer = RecordingTrainer()
+        trainer.fit(model="model", datamodule="data")
+        seen["kwargs"] = trainer.kwargs
+        seen["argv"] = argv
+
+    code = main(
+        argv=["--name", "kept", "--resume", str(checkpoint), "--dataset_path", "somewhere"],
+        settings=launch_settings(resume_from=str(other)),
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=runner,
+        train_script=script,
+    )
+
+    assert code == 0
+    assert seen["kwargs"]["ckpt_path"] == str(checkpoint)
+    assert seen["kwargs"]["model"] == "model"
+    assert seen["kwargs"]["datamodule"] == "data"
+    assert "--resume" not in seen["argv"]
+    assert seen["argv"][seen["argv"].index("--name") + 1] == "kept"
+    assert seen["argv"][seen["argv"].index("--dataset_path") + 1] == "somewhere"
+    assert RecordingTrainer.fit.__name__ == "fit"
+
+
+def test_the_settings_resume_path_is_used_when_the_flag_is_absent(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    checkpoint = tmp_path / "iter1000.ckpt"
+    checkpoint.write_bytes(b"checkpoint")
+    seen = {}
+
+    def runner(argv):
+        trainer = RecordingTrainer()
+        trainer.fit(model="model", datamodule="data")
+        seen["kwargs"] = trainer.kwargs
+
+    code = main(
+        argv=[f"--output_dir={TRAINVAL.output_dir}"],
+        settings=replace(TRAINVAL, wrapper_module="flow_probe_pkg.wrapper", resume_from=str(checkpoint)),
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=runner,
+        train_script=script,
+    )
+
+    assert code == 0
+    assert seen["kwargs"]["ckpt_path"] == str(checkpoint)
+    assert TRAINVAL.resume_from is None
+
+
+def test_a_missing_checkpoint_exits_before_the_runner(tmp_path, monkeypatch, capsys):
+    script = stand_in(tmp_path, monkeypatch)
+    missing = tmp_path / "gone.ckpt"
+    called = []
+    factory = factory_module()
+    registry = registry_of(stock_config())
+    original_factory = factory.algo_factory
+    original_registry = registry.get_registered_experiment_config
+    original_fit = RecordingTrainer.fit
+
+    code = main(
+        argv=["--resume", str(missing)],
+        settings=launch_settings(),
+        factory_module=factory,
+        registry_module=registry,
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=called.append,
+        train_script=script,
+    )
+
+    assert code == 1
+    assert called == []
+    assert str(missing) in capsys.readouterr().err
+    assert factory.algo_factory is original_factory
+    assert registry.get_registered_experiment_config is original_registry
+    assert RecordingTrainer.fit is original_fit
+
+
+def test_a_resume_directory_exits_before_the_runner(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    called = []
+    folder = tmp_path / "checkpoints"
+    folder.mkdir()
+    code = main(
+        argv=[f"--resume={folder}"],
+        settings=launch_settings(),
+        factory_module=factory_module(),
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=called.append,
+        train_script=script,
+    )
+    assert code == 1
+    assert called == []
+
+
+def test_a_failed_resume_restores_the_factory_and_registry(tmp_path, monkeypatch):
+    script = stand_in(tmp_path, monkeypatch)
+    checkpoint = tmp_path / "last.ckpt"
+    checkpoint.write_bytes(b"checkpoint")
+    factory = factory_module()
+    registry = registry_of(stock_config())
+    original_factory = factory.algo_factory
+    original_registry = registry.get_registered_experiment_config
+    original_fit = RecordingTrainer.fit
+
+    def runner(argv):
+        raise RuntimeError("stopped")
+
+    with pytest.raises(RuntimeError, match="stopped"):
+        main(
+            argv=["--resume", str(checkpoint)],
+            settings=launch_settings(),
+            factory_module=factory,
+            registry_module=registry,
+            callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+            trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+            runner=runner,
+            train_script=script,
+        )
+
+    assert factory.algo_factory is original_factory
+    assert registry.get_registered_experiment_config is original_registry
+    assert RecordingTrainer.fit is original_fit
+
+
+@pytest.mark.parametrize("argv", [["--resume"], ["--resume="], ["--resume", "  "], ["--resume", "a.ckpt", "--resume", "b.ckpt"]])
+def test_a_bad_resume_flag_exits_before_the_runner(tmp_path, monkeypatch, capsys, argv):
+    script = stand_in(tmp_path, monkeypatch)
+    called = []
+    factory = factory_module()
+    original_factory = factory.algo_factory
+    code = main(
+        argv=argv,
+        settings=launch_settings(),
+        factory_module=factory,
+        registry_module=registry_of(stock_config()),
+        callbacks_module=SimpleNamespace(ModelCheckpoint=RecordingCheckpoint),
+        trainer_module=SimpleNamespace(Trainer=RecordingTrainer),
+        runner=called.append,
+        train_script=script,
+    )
+    assert code == 1
+    assert called == []
+    assert capsys.readouterr().err
+    assert factory.algo_factory is original_factory
+
+
+def test_a_later_resume_install_replaces_the_previous_path():
+    class LocalTrainer:
+        def fit(self, *args, **kwargs):
+            self.kwargs = dict(kwargs)
+
+    module = SimpleNamespace(Trainer=LocalTrainer)
+    original = LocalTrainer.fit
+    install_resume(module, "first.ckpt")
+    restore = install_resume(module, None)
+    trainer = LocalTrainer()
+    trainer.fit(model="model", datamodule="data")
+    assert "ckpt_path" not in trainer.kwargs
+
+    module.Trainer.fit = original
+    install_resume(module, "first.ckpt")
+    restore = install_resume(module, "second.ckpt")
+    trainer = LocalTrainer()
+    trainer.fit(model="model", datamodule="data", ckpt_path="kept")
+    assert trainer.kwargs["ckpt_path"] == "kept"
+    trainer.fit(model="model", datamodule="data")
+    assert trainer.kwargs == {
+        "model": "model",
+        "datamodule": "data",
+        "ckpt_path": "second.ckpt",
+    }
+    restore()
+    assert LocalTrainer.fit is original

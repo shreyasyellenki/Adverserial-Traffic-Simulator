@@ -51,7 +51,7 @@ Guidance calls the existing `EgoPathDistance` on the clean action estimate after
 Two data settings, one architecture:
 
 - Smoke job: wired. `nusc_mini` and the existing `data/nuscenes` cache, a few hundred steps, rollout off. Read `FM_run.md`.
-- Comparison job: not wired. nuScenes trainval annotations and maps only, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Cap the first run well under the released checkpoint's 70k iterations, save resumable checkpoints, and stop if validation loss diverges. The 70k-iteration CTG budget is not assumed.
+- Comparison job: settings object is `TRAINVAL`. Read `FM_run.md` for the step cap, the 1,000-step checkpoint interval, and `--resume`. The launch command is not written yet. nuScenes trainval annotations and maps only, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Cap the first run well under the released checkpoint's 70k iterations, and stop if validation loss diverges. The 70k-iteration CTG budget is not assumed.
 
 ## Closed-loop comparison
 
@@ -83,5 +83,5 @@ The ego-path cost does not require the adversary to arrive when the ego does, wh
 2. **Done.** Add `scripts/flow_wrapper.py` so sampling returns the same positions and yaws as the diffuser. The launcher already calls this class.
 3. **Done.** Run the 300-step mini training and record the fixed-batch and finite-sample checks in `FM_run.md`.
 4. **Done.** Connect the Flow Matching checkpoint to the existing closed-loop runner and verify the IDM, guidance, timing, and scoring path on one mini scene.
-5. Add the trainval training config with separate splits and resumable checkpoints. Agree on a step or GPU-hour limit before launching the comparison training on AWS.
+5. The trainval settings, checkpoint interval, and resume path are in the launcher. Read `FM_run.md`. Add the launch command, and agree on a step or GPU-hour limit before launching the comparison training on AWS.
 6. Use the trainval checkpoint to check the guidance scale on a few scenes, then run the full comparison. Use the same GPU type for the timing comparison with CTG.

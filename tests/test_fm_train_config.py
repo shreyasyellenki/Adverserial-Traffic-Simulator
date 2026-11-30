@@ -97,6 +97,7 @@ def test_default_settings_match_the_mini_scene_editor_layout():
     assert MINI_TRAIN.output_dir == "runs/fm_mini"
     assert MINI_TRAIN.debug is False
     assert MINI_TRAIN.log_wandb is True
+    assert MINI_TRAIN.resume_from is None
     assert MINI_TRAIN.data_dirs == {"nusc_mini": "data/nuscenes"}
 
 
@@ -266,6 +267,9 @@ def test_settings_cannot_be_mutated():
         ({"step_time": -0.1}, "step_time"),
         ({"rollout_enabled": 0}, "bool"),
         ({"save_every_n_steps": 0}, "save_every_n_steps"),
+        ({"resume_from": ""}, "resume_from"),
+        ({"resume_from": "  "}, "resume_from"),
+        ({"resume_from": 1}, "resume_from"),
     ],
 )
 def test_invalid_settings_are_rejected(kwargs, message):

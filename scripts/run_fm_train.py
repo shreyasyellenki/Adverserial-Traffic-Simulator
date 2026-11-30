@@ -14,13 +14,18 @@ the config's algorithm name matches ``algo_name``. That class has to accept
 ``train.py`` loads. CTG's fixed callback is hardcoded at
 ``FIXED_CHECKPOINT_INTERVAL`` steps and does not keep a last file. The patch
 points that callback at ``checkpoint_every`` and sets ``save_last``.
+``install_resume`` patches ``Trainer.fit`` before ``train.py`` loads.
+``resume_from`` is passed as ``ckpt_path`` when it names a checkpoint file.
+An unset resume leaves ``fit`` unchanged. ``train.py`` does not accept
+``--resume``, so that flag is removed before the training script sees it.
 
 ``main`` loads the wrapper, installs those patches, and points the registered
 experiment config through ``apply_mini_overrides`` before it runs
 ``third_party/CTG/scripts/train.py``. ``config_name``, ``experiment_name``,
 ``output_dir``, and ``debug`` are the launch values. A command-line
 ``--config_name``, ``--config_file``, ``--name``, ``--output_dir``, or
-``--debug`` replaces the matching default.
+``--debug`` replaces the matching default. ``--resume`` replaces
+``resume_from``.
 
 This module does not import CTG. The CTG factory and registry are imported
 only when a launch does not pass those modules in.
@@ -100,7 +105,9 @@ class MiniTrainSettings:
     ``config_name`` is the registered CTG experiment. ``experiment_name`` and
     ``output_dir`` are the smoke-run directory. ``debug`` adds ``--debug``
     when the command line does not already pass it. ``log_wandb`` is written
-    onto the cloned training config.
+    onto the cloned training config. ``resume_from`` is a checkpoint file
+    passed to ``Trainer.fit`` as ``ckpt_path``. Leave it unset to start
+    a new run.
     """
 
     train_sources: Tuple[str, ...] = ("nusc_mini",)
@@ -123,6 +130,7 @@ class MiniTrainSettings:
     debug: bool = False
     log_wandb: bool = True
     save_every_n_steps: Optional[int] = None
+    resume_from: Optional[str] = None
 
     def __post_init__(self):
         object.__setattr__(self, "train_sources", _split_names("train_sources", self.train_sources))
@@ -155,6 +163,8 @@ class MiniTrainSettings:
             _positive_int("save_every_n_steps", self.save_every_n_steps)
             if self.save_every_n_steps >= self.num_steps:
                 raise ValueError("save_every_n_steps must be shorter than num_steps")
+        if self.resume_from is not None:
+            _nonempty("resume_from", self.resume_from)
 
     @property
     def checkpoint_every(self):
@@ -370,6 +380,61 @@ def _is_fixed_checkpoint(kwargs):
     )
 
 
+def install_resume(trainer_module=None, resume_from=None):
+    """Pass ``resume_from`` into ``Trainer.fit`` as ``ckpt_path``.
+
+    Lightning 1.8 resumes from ``fit(..., ckpt_path=...)``. CTG calls
+    ``fit`` without that argument. An unset resume does not add it. A path
+    already passed by the caller is left unchanged. Installing again
+    replaces the previous patch instead of stacking. Pass
+    ``trainer_module`` in tests. The default imports Lightning, so call
+    this before ``train.py`` runs and do not call it at import time.
+    """
+    if resume_from is not None:
+        _nonempty("resume_from", resume_from)
+    if trainer_module is None:
+        import pytorch_lightning as pl
+
+        trainer_module = pl
+
+    current = trainer_module.Trainer.fit
+    original = getattr(current, "__wrapped_fit__", current)
+
+    def fit(self, *args, **kwargs):
+        if resume_from is not None and "ckpt_path" not in kwargs:
+            kwargs = dict(kwargs)
+            kwargs["ckpt_path"] = resume_from
+        return original(self, *args, **kwargs)
+
+    fit.__wrapped_fit__ = original
+    trainer_module.Trainer.fit = fit
+
+    def restore():
+        trainer_module.Trainer.fit = original
+
+    return restore
+
+
+def take_resume(user_args, settings):
+    """Return ``user_args`` without ``--resume``, and the checkpoint path.
+
+    The command-line path wins. An omitted flag uses ``settings.resume_from``,
+    which is ``None`` when the launch is a new run. ``train.py`` rejects
+    unknown arguments, so the flag has to be removed here.
+    """
+    if not isinstance(settings, MiniTrainSettings):
+        raise TypeError("settings must be MiniTrainSettings")
+    args = list(user_args)
+    value = _pop_flag(args, "--resume")
+    if value is _MISSING:
+        return args, settings.resume_from
+    if _blank(value):
+        raise ValueError("--resume needs a value")
+    if _option_present(args, "--resume"):
+        raise ValueError("--resume can be set once")
+    return args, value
+
+
 def install_config_override(registry_module=None, settings=None):
     """Return registered configs with the mini settings applied.
 
@@ -443,6 +508,7 @@ def main(
     factory_module=None,
     registry_module=None,
     callbacks_module=None,
+    trainer_module=None,
     runner=None,
     train_script=None,
 ):
@@ -451,8 +517,9 @@ def main(
     ``argv`` is the list of arguments after this script's name. The wrapper
     is loaded before the patches, and the patches are installed before the
     training script is loaded. A missing wrapper prints its message and
-    returns 1 without starting training. Pass ``runner`` to receive the
-    argument vector instead of executing ``train.py``.
+    returns 1 without starting training. A resume path that is not a file
+    returns 1 before the runner. Pass ``runner`` to receive the argument
+    vector instead of executing ``train.py``.
     """
     if settings is None:
         settings = MINI_TRAIN
@@ -467,6 +534,7 @@ def main(
         )
         return 1
     try:
+        user_args, resume_from = take_resume(user_args, settings)
         train_argv = build_train_argv(user_args, settings, script)
     except ValueError as exc:
         print(exc, file=sys.stderr)
@@ -475,11 +543,19 @@ def main(
     restore_factory = None
     restore_registry = None
     restore_checkpoints = None
+    restore_trainer = None
     try:
         load_wrapper(settings)
         restore_factory = install_flow_factory(factory_module, settings)
         restore_registry = install_config_override(registry_module, settings)
         restore_checkpoints = install_checkpoint_interval(callbacks_module, settings)
+        restore_trainer = install_resume(trainer_module, resume_from)
+        if resume_from is not None and not Path(resume_from).is_file():
+            print(
+                f"{resume_from} is missing. Pass the path to a checkpoint file.",
+                file=sys.stderr,
+            )
+            return 1
         if runner is None:
             run_train_script(train_argv)
         else:
@@ -488,6 +564,8 @@ def main(
         print(exc, file=sys.stderr)
         return 1
     finally:
+        if restore_trainer is not None:
+            restore_trainer()
         if restore_checkpoints is not None:
             restore_checkpoints()
         if restore_registry is not None:
@@ -495,6 +573,24 @@ def main(
         if restore_factory is not None:
             restore_factory()
     return 0
+
+
+def _pop_flag(args, flag):
+    prefix = flag + "="
+    for index, arg in enumerate(args):
+        if arg == flag:
+            if index + 1 >= len(args) or str(args[index + 1]).startswith("--"):
+                raise ValueError(f"{flag} needs a value")
+            value = args[index + 1]
+            del args[index:index + 2]
+            return value
+        if arg.startswith(prefix):
+            value = arg[len(prefix):]
+            if value == "":
+                raise ValueError(f"{flag} needs a value")
+            del args[index]
+            return value
+    return _MISSING
 
 
 def _option_present(args, option):

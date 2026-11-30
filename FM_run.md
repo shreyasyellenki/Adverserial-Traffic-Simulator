@@ -2,7 +2,7 @@
 
 Jiachen ran and verified the 300-step Flow Matching training on nuScenes mini. He added `--flow` to the existing guidance runner and used the final mini checkpoint to test the IDM ego, ego-path guidance, and scoring on `scene-0916`.
 
-Use the mini annotations and maps for the runs below. Formal trainval training is a separate job.
+Use the mini annotations and maps for the runs below. Formal trainval training is a separate job. This file is the handoff for both: the mini command, the trainval settings, the checkpoint interval, and how to resume.
 
 ## Where to run it
 
@@ -31,6 +31,8 @@ For this smoke run the clone uses:
 - algorithm name `flow`
 
 The scene-editor edit in `CTG_run.md` is not part of this command. Run from the repository root so `data/nuscenes` and `data/cache` resolve. The first launch builds the trajdata cache and will spend time on the maps before the first step.
+
+The fixed checkpoint for this smoke run is every 300 steps, because `save_every_n_steps` is unset and the interval then follows `num_steps`. It also writes `last.ckpt`. `--debug` does not change that callback.
 
 ## Command
 
@@ -134,13 +136,24 @@ weights, training config and verification, and the exported `scene-0916`
 rollout with logs and score CSVs. Its `README.md` points to the relevant
 results in each subfolder.
 
+## Checkpoints and resume
+
+CTG's trainer hardcodes one checkpoint callback at 10,000 steps and does not keep a last file. That interval is past both the 300-step mini run and the 5,000-step trainval cap, so the job would finish with nothing to resume. `scripts/run_fm_train.py` patches that callback before `train.py` loads. The patch applies only to the callback named `iter{step}`. Validation and rollout callbacks stay as CTG wrote them.
+
+The interval is `save_every_n_steps` on the settings object. Leave it unset and the interval is `num_steps`. A value that is set has to be shorter than `num_steps`. Files go in that run's `checkpoints/` directory: `iter{step}.ckpt` on the interval, and `last.ckpt` at the end.
+
+`TRAINVAL.save_every_n_steps` is 1000. `TRAINVAL.num_steps` is 5000. 1000 is also longer than the registered validation interval of 500, which CTG requires before it will save the best validation checkpoint. Change the interval by replacing that one field. Do not pass `--debug` on the trainval job. Debug rewrites the config save interval to 10 and does not write the terminal log. `TRAINVAL` already turns wandb off.
+
+Resume from a checkpoint file:
+
+```bash
+python -m scripts.run_fm_train --resume path/to/checkpoints/last.ckpt
+```
+
+`--resume` belongs to the launcher. It is removed before CTG parses arguments, and Lightning receives the file as `ckpt_path` on `Trainer.fit`. A path on the command line wins over `resume_from` on the settings object. A missing file or a directory stops the launch before training starts. Omit `--resume` to start a new run.
+
+The command above still uses the mini settings. `TRAINVAL` is a separate settings object in `scripts/run_fm_train.py`. Resuming a trainval checkpoint with the mini command would train on `nusc_mini` for 300 steps. Use the trainval launch command, with the same `--resume`, when that command is added below.
+
 ## Next AWS run
 
-The team needs a trainval training configuration with separate training and
-validation splits, resumable checkpoints, and an agreed step or GPU-hour
-limit for the first run. The step cap is `TRAINVAL.num_steps` in
-`scripts/run_fm_train.py`, currently 5000, which is under the released
-checkpoint's 70,000 iterations. Change that one field when the group picks a
-different limit. Once the configuration and limit are ready, Jiachen can run
-training on AWS. With that checkpoint, check the guidance scale on a small
-set of scenes before running the full comparison.
+`TRAINVAL` trains on `nusc_trainval-train` and validates on `nusc_trainval-val`. The data directory is `data/nuscenes-trainval`. The step cap is `TRAINVAL.num_steps`, currently 5000, which is under the released checkpoint's 70,000 iterations. Change that one field when the group picks a different limit. The checkpoint interval and `--resume` are in the section above. The command that launches `TRAINVAL` instead of the mini settings still needs to be added here. Once that command and the limit are settled, Jiachen can run training on AWS. With that checkpoint, check the guidance scale on a small set of scenes before running the full comparison.
