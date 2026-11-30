@@ -41,6 +41,15 @@ def dataset_id(source):
     return source.split("-", 1)[0]
 
 
+def _split_names(name, value):
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        raise TypeError(f"{name} must be a sequence of trajdata split names")
+    names = tuple(value)
+    if not names or any(_blank(source) for source in names):
+        raise ValueError(f"{name} must contain at least one split name")
+    return names
+
+
 def _blank(value):
     return not isinstance(value, str) or value.strip() == ""
 
@@ -74,16 +83,19 @@ class MiniTrainSettings:
     ``future_num_frames``. ``history_num_frames`` is also written to the ego
     and neighbor history lengths. A checkpoint is saved every
     ``save_every_n_steps`` steps, or every ``num_steps`` when that field is
-    left unset. ``sources`` names the trajdata splits. The dataset-directory
-    key is the split name before the first hyphen, which is how trajdata
-    names ``nusc_mini`` and ``nusc_trainval-train``. ``wrapper_module`` and
+    left unset. ``train_sources`` names the trajdata training splits.
+    ``valid_sources`` names the validation splits when it is set, and
+    otherwise repeats ``train_sources``. The dataset-directory key is the
+    split name before the first hyphen, which is how trajdata names
+    ``nusc_mini`` and ``nusc_trainval-train``. ``wrapper_module`` and
     ``wrapper_class`` name the flow model the factory builds for ``algo_name``.
     ``config_name`` is the registered CTG experiment. ``experiment_name`` and
     ``output_dir`` are the smoke-run directory. ``debug`` adds ``--debug``
     when the command line does not already pass it.
     """
 
-    sources: Tuple[str, ...] = ("nusc_mini",)
+    train_sources: Tuple[str, ...] = ("nusc_mini",)
+    valid_sources: Optional[Tuple[str, ...]] = None
     data_dir: str = "data/nuscenes"
     cache_location: str = "data/cache"
     horizon: int = 52
@@ -103,13 +115,11 @@ class MiniTrainSettings:
     save_every_n_steps: Optional[int] = None
 
     def __post_init__(self):
-        sources = self.sources
-        if isinstance(sources, str) or not isinstance(sources, Sequence):
-            raise TypeError("sources must be a sequence of trajdata split names")
-        sources = tuple(sources)
-        if not sources or any(_blank(source) for source in sources):
-            raise ValueError("sources must contain at least one split name")
-        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "train_sources", _split_names("train_sources", self.train_sources))
+        if self.valid_sources is not None:
+            object.__setattr__(
+                self, "valid_sources", _split_names("valid_sources", self.valid_sources)
+            )
 
         _nonempty("data_dir", self.data_dir)
         _nonempty("cache_location", self.cache_location)
@@ -139,8 +149,15 @@ class MiniTrainSettings:
         return self.save_every_n_steps
 
     @property
+    def validation_sources(self):
+        if self.valid_sources is None:
+            return self.train_sources
+        return self.valid_sources
+
+    @property
     def data_dirs(self):
-        return {dataset_id(source): self.data_dir for source in self.sources}
+        names = self.train_sources + self.validation_sources
+        return {dataset_id(source): self.data_dir for source in names}
 
 
 MINI_TRAIN = MiniTrainSettings()
@@ -160,8 +177,8 @@ def apply_mini_overrides(config, settings=None):
 
     train = config.train
     algo = config.algo
-    train.trajdata_source_train = list(settings.sources)
-    train.trajdata_source_valid = list(settings.sources)
+    train.trajdata_source_train = list(settings.train_sources)
+    train.trajdata_source_valid = list(settings.validation_sources)
     train.trajdata_data_dirs = dict(settings.data_dirs)
     train.trajdata_cache_location = settings.cache_location
     train.training.batch_size = settings.batch_size

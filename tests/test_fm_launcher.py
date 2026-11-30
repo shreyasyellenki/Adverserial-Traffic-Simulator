@@ -273,7 +273,7 @@ def test_runner_sees_patches_and_the_mini_config_before_training(probe):
     registry = registry_of(stored)
     settings = wrapper_settings(
         probe,
-        sources=("nusc_mini",),
+        train_sources=("nusc_mini",),
         horizon=8,
         num_steps=40,
         algo_name="flow_trial",

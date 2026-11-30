@@ -77,7 +77,8 @@ def test_importing_the_module_does_not_import_tbsim():
 
 
 def test_default_settings_match_the_mini_scene_editor_layout():
-    assert MINI_TRAIN.sources == ("nusc_mini",)
+    assert MINI_TRAIN.train_sources == ("nusc_mini",)
+    assert MINI_TRAIN.valid_sources is None
     assert MINI_TRAIN.data_dir == "data/nuscenes"
     assert MINI_TRAIN.cache_location == "data/cache"
     assert MINI_TRAIN.horizon == 52
@@ -139,7 +140,7 @@ def test_one_changed_field_leaves_the_other_defaults():
 def test_a_replaced_settings_object_is_applied_verbatim():
     settings = replace(
         MINI_TRAIN,
-        sources=("nusc_mini-holdout", "nusc_trainval-train"),
+        train_sources=("nusc_mini-holdout", "nusc_trainval-train"),
         data_dir="data/other",
         cache_location="data/other_cache",
         horizon=20,
@@ -188,13 +189,13 @@ def test_omitted_checkpoint_interval_follows_the_step_cap():
 
 
 def test_applied_lists_and_dicts_are_not_shared_with_the_settings():
-    settings = replace(MINI_TRAIN, sources=("nusc_mini",))
+    settings = replace(MINI_TRAIN, train_sources=("nusc_mini",))
     first = apply_mini_overrides(stock_config(), settings)
     first.train.trajdata_source_train.append("nusc_trainval-train")
     first.train.trajdata_data_dirs["nusc_test"] = "somewhere"
     second = apply_mini_overrides(stock_config(), settings)
 
-    assert settings.sources == ("nusc_mini",)
+    assert settings.train_sources == ("nusc_mini",)
     assert second.train.trajdata_source_train == ["nusc_mini"]
     assert second.train.trajdata_data_dirs == {"nusc_mini": settings.data_dir}
     assert first.train.trajdata_source_train is not second.train.trajdata_source_train
@@ -215,10 +216,10 @@ def test_applying_twice_matches_applying_once():
 
 
 def test_a_list_of_sources_is_stored_as_a_tuple():
-    settings = MiniTrainSettings(sources=["nusc_mini", "nusc_trainval-val"])
+    settings = MiniTrainSettings(train_sources=["nusc_mini", "nusc_trainval-val"])
     config = apply_mini_overrides(stock_config(), settings)
 
-    assert settings.sources == ("nusc_mini", "nusc_trainval-val")
+    assert settings.train_sources == ("nusc_mini", "nusc_trainval-val")
     assert config.train.trajdata_source_train == ["nusc_mini", "nusc_trainval-val"]
     assert config.train.trajdata_data_dirs == {
         "nusc_mini": MINI_TRAIN.data_dir,
@@ -240,9 +241,9 @@ def test_settings_cannot_be_mutated():
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({"sources": ()}, "at least one"),
-        ({"sources": ("",)}, "at least one"),
-        ({"sources": "nusc_mini"}, "sequence"),
+        ({"train_sources": ()}, "at least one"),
+        ({"train_sources": ("",)}, "at least one"),
+        ({"train_sources": "nusc_mini"}, "sequence"),
         ({"data_dir": "  "}, "data_dir"),
         ({"cache_location": ""}, "cache_location"),
         ({"algo_name": ""}, "algo_name"),
@@ -277,7 +278,8 @@ def test_a_plain_dict_is_not_accepted_as_settings():
 
 def _defaults():
     return {
-        "sources": MINI_TRAIN.sources,
+        "train_sources": MINI_TRAIN.train_sources,
+        "valid_sources": MINI_TRAIN.valid_sources,
         "data_dir": MINI_TRAIN.data_dir,
         "cache_location": MINI_TRAIN.cache_location,
         "horizon": MINI_TRAIN.horizon,
