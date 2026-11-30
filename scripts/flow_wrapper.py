@@ -282,6 +282,14 @@ def _build_classes():
                 ),
             )
 
+        def on_save_checkpoint(self, checkpoint):
+            super().on_save_checkpoint(checkpoint)
+            checkpoint["cur_train_step"] = self.cur_train_step
+
+        def on_load_checkpoint(self, checkpoint):
+            super().on_load_checkpoint(checkpoint)
+            self.cur_train_step = checkpoint.get("cur_train_step", checkpoint.get("global_step", 0))
+
         def set_flow_sampling(self, num_steps=None, guidance_scale=None):
             policies = [self.nets["policy"]]
             if self.use_ema:

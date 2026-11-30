@@ -176,9 +176,13 @@ python -m scripts.run_fm_train --resume path/to/checkpoints/last.ckpt
 
 `--resume` belongs to the launcher. It is removed before CTG parses arguments, and Lightning receives the file as `ckpt_path` on `Trainer.fit`. A path on the command line wins over `resume_from` on the settings object. A missing file or a directory stops the launch before training starts. Omit `--resume` to start a new run.
 
+Flow Matching checkpoints save the training counter used by EMA. On resume,
+older checkpoints recover the counter from Lightning's saved `global_step`,
+so a run that has passed EMA warmup continues averaging the saved weights.
+
 That command still uses the mini settings. A trainval checkpoint has to be resumed with `--trainval` as well, or the job trains on `nusc_mini` for 300 steps.
 
-## Next AWS run
+## Trainval launch
 
 Put the trainval annotations and maps in the `data_dir` from the table, including the map-expansion masks the devkit needs. Download that on the cluster, not on the Mac. Do not pass `--dataset_path` to select the split, and do not pass `--debug`.
 
@@ -196,4 +200,82 @@ Continue that same job from its last checkpoint:
 python -m scripts.run_fm_train --trainval --resume runs/fm_trainval/fm_trainval/run0/checkpoints/last.ckpt
 ```
 
-Once the group settles the step cap, Jiachen can run this on AWS. With that checkpoint, check the guidance scale on a small set of scenes before running the full comparison.
+## Trainval and closed-loop results
+
+Jiachen ran the 5,000-step trainval probe on an NVIDIA A10G and saved
+`runs/fm_trainval/fm_trainval_probe_5k/run0/checkpoints/last.ckpt`.
+The training command took 20m 08s including cache setup.
+On the same 256 held-out windows from 109 validation scenes, with 10 samples
+per window, the 5,000-step EMA checkpoint had lower flow loss and lower
+best-of-10 errors. The 4,000-step checkpoint had lower average errors.
+
+| EMA checkpoint | Flow loss | Avg. ADE (m) | Avg. FDE (m) | Best-of-10 ADE (m) | Best-of-10 FDE (m) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,000 | 3.272 | 1.318 | 3.298 | 0.751 | 1.845 |
+| 5,000 | 2.859 | 1.458 | 3.643 | 0.691 | 1.661 |
+
+After the small-scene guidance checks, Jiachen evaluated the 5,000-step EMA
+checkpoint on the same 10 nuScenes mini scenes as the original CTG sweep.
+Each rollout used seed 0, 100 simulation steps, one scene per batch, the
+`current_speed` stationary mask, and the same stock guidance plus
+`ego_path_distance`. IDM controlled the ego in nine scenes. The parked ego
+in `scene-0553` stayed with the learned policy in both runs. The comparison
+checked scene order, track IDs, and initial track positions across models.
+
+Five of the ten rollout scenes also belong to the 500-scene Flow Matching
+training split: `scene-0655`, `scene-0757`, `scene-1077`, `scene-1094`,
+and `scene-1100`. The table reports a nuScenes mini comparison with
+training-split overlap. The 256-window validation comparison above uses
+the separate `nusc_trainval-val` split.
+
+| Ego-path weight | Model | Agent box collision | Agent failure | Disk off-road | Realism deviation | Ego collision scenes | Ego near-miss scenes | Min. ego TTC (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1.0 | CTG | 9.76% | 10.35% | 1.38% | 0.0603 | 0/10 | 0/10 | 0.129 |
+| 1.0 | Flow Matching | 14.68% | 22.45% | 4.67% | 0.0904 | 1/10 | 1/10 | 0.000 |
+| 2.0 | CTG | 8.70% | 10.96% | 1.54% | 0.0678 | 0/10 | 1/10 | 0.129 |
+| 2.0 | Flow Matching | 11.35% | 19.12% | 4.52% | 0.0869 | 1/10 | 1/10 | 0.000 |
+| 5.0 | CTG | 7.54% | 9.79% | 1.71% | 0.0515 | 0/10 | 0/10 | 0.129 |
+| 5.0 | Flow Matching | 15.83% | 24.55% | 4.85% | 0.0962 | 1/10 | 1/10 | 0.000 |
+
+A near miss is a positive box gap of at most 1 m. A scene can count as both
+a collision and a near miss at different frames or with different vehicles.
+All Flow Matching ego collision and near-miss counts came from `scene-1094`.
+Track 4 contacted the ego at 8.6 s at weights 1 and 2. Track 2 contacted it
+at 6.6 s at weight 5. Guided track 5 stayed at least 1.70 m from the ego
+across the three settings. In `scene-0916`, where CTG at weight 2 reached a
+0.106 m gap, the Flow Matching guided track stayed at least 9.37 m away at
+all three weights.
+
+Flow Matching had higher agent failure, collision, off-road, and realism
+deviation values at each tested weight. Realism deviation did not rise
+monotonically with weight for either model. This compares the 5,000-step
+Flow Matching model with the released 70,000-step CTG checkpoint. The runs
+do not isolate how much of the gap comes from training budget or sampler.
+
+The local handoff folder `fm-5k-formal-2026-11-30` contains the aggregate
+and per-scene CSVs, trajectory HDF5 files, configurations, and logs. The
+training logs, validation comparison, and checkpoint are in
+`fm-trainval-probe-5k-2026-11-29`.
+
+### Same-GPU timing at weight 1.0
+
+We reran the released CTG checkpoint on the same AWS A10G instance used
+for the saved 5,000-step Flow Matching run. Both used seed 0, the same
+ordered 10 mini scenes, 100 simulation steps, one scene per batch, a
+replan every five simulation steps, and ego-path weight 1.0. Both timers
+covered the same closed-loop rollout call, excluding model loading,
+trajectory export, and post-run scoring. The two runs matched all 169
+agent track IDs and starting positions within 2 mm.
+
+| Model | Sampler steps per replan | Network calls across 10 scenes | Total rollout time (s) | Median scene time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| CTG | 100 | 20,000 | 1,231.924 | 114.510 |
+| Flow Matching | 10 | 2,000 | 811.785 | 72.949 |
+
+Across these ten scenes, the ratio of CTG to Flow Matching rollout time
+was 1.52, corresponding to 34.1% less time for Flow Matching. Flow
+Matching was faster in all ten scenes. These timings are from one pass
+per model at weight 1.0.
+
+The local folder `ctg-a10g-timing-2026-11-30` contains the per-scene
+timings, summary, and logs for both models.

@@ -149,3 +149,23 @@ def test_flow_traffic_model_subclasses_the_diffuser():
     from scripts.flow_wrapper import FlowTrafficModel
 
     assert issubclass(FlowTrafficModel, algos.DiffuserTrafficModel)
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "expected_step"),
+    [({"global_step": 5000}, 5000), ({"global_step": 5000, "cur_train_step": 5003}, 5003)],
+)
+def test_checkpoint_restores_and_saves_the_ema_step(checkpoint, expected_step):
+    pytest.importorskip("tbsim.algos.algos", reason="CTG is not importable")
+    from scripts.flow_wrapper import FlowTrafficModel
+    from tbsim.configs.registry import get_registered_experiment_config
+    from tbsim.utils.trajdata_utils import get_modality_shapes
+
+    cfg = get_registered_experiment_config("trajdata_nusc_diff")
+    model = FlowTrafficModel(cfg.algo, get_modality_shapes(cfg), cfg.registered_name)
+    model.on_load_checkpoint(checkpoint)
+    assert model.cur_train_step == expected_step
+
+    saved = {}
+    model.on_save_checkpoint(saved)
+    assert saved["cur_train_step"] == expected_step
