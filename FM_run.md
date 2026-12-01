@@ -279,3 +279,37 @@ per model at weight 1.0.
 
 The local folder `ctg-a10g-timing-2026-11-30` contains the per-scene
 timings, summary, and logs for both models.
+
+### 25k checkpoint and closed-loop results
+
+Jiachen resumed the 5k trainval run to 25,000 steps on an A10G. On the same
+256 held-out windows, average ADE/FDE (meters) were 1.381/3.432 at 15k,
+1.382/3.452 at 20k, and 1.378/3.439 at 25k. Both errors were nearly flat
+over this interval.
+
+The 25k EMA policy ran on the same 10 mini scenes at seed 0 with ego-path
+weights 1, 2, and 5. Five of these scenes overlap the FM training split.
+Across 30 rollouts there were zero ego collisions and zero guided-car near
+misses (positive box gap of at most 1 m). Varying the weight changed the
+closest guided-car gap by less than 2 cm in nine scenes. In the exception,
+`scene-0757`, the gaps were 4.92, 5.52, and 2.01 m at weights 1, 2, and 5.
+In `scene-0916` at weight 2, the original CTG sweep reached 0.106 m and
+25k FM reached 9.37 m.
+
+The weight-1 comparison below uses the same A10G and the same 10 scenes.
+ADE and FDE here measure closed-loop position error against the recordings.
+Collision and disk off-road rates cover all vehicles.
+
+| Model | Sampling steps per replan | Rollout time (s) | ADE (m) | FDE (m) | Box collision | Disk off-road |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Released CTG (70k) | 100 | 1,231.924 | 3.92 | 10.33 | 4.44% | 1.36% |
+| Flow Matching (25k) | 10 | 799.448 | 3.37 | 9.11 | 14.30% | 4.52% |
+
+FM took 35.1% less rollout time at these settings. Its lower position
+errors came with higher collision and off-road rates. A speed comparison
+at matched quality would require varying the sampling steps for both models.
+
+The local handoff folders are `fm-trainval-resume-25k-2026-11-30`
+(checkpoint and training logs), `fm-trainval-checkpoint-comparison-2026-11-30`
+(paired validation), and `fm-25k-closed-loop-2026-11-30` (per-scene
+scores, aggregated metrics, and rollout trajectories for each weight).
