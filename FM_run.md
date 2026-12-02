@@ -313,3 +313,119 @@ The local handoff folders are `fm-trainval-resume-25k-2026-11-30`
 (checkpoint and training logs), `fm-trainval-checkpoint-comparison-2026-11-30`
 (paired validation), and `fm-25k-closed-loop-2026-11-30` (per-scene
 scores, aggregated metrics, and rollout trajectories for each weight).
+
+## Paired CTG and Flow Matching training
+
+We trained CTG diffusion and Flow Matching (FM) from scratch on the same
+100- and 500-scene training sets from `nusc_trainval-train`. The 100 scenes
+were sampled from the 500 with selection seed 723. Each pair used the same
+inputs, network architecture, training settings, batch size of 4, and
+training seed of 1. Each model trained for 60 minutes on the same AWS A10G,
+with checkpoints at 30 and 60 minutes. The training timer excluded dataset
+setup and checkpoint writing. This comparison used one training seed.
+
+### Open-loop validation
+
+We evaluated all eight EMA checkpoints on the same 256 windows from 109
+`nusc_trainval-val` scenes, with 10 predictions per window and fixed
+evaluation seeds. Guidance and stationary masking were disabled for both
+models. The average columns average across the 10 predictions. The best
+columns report the minimum error across the 10 predictions for each
+window. ADE averages displacement error across the prediction horizon,
+and FDE measures displacement error at the final timestep.
+
+| Training scenes | Model | Training time (min) | Optimizer steps | Avg. ADE (m) | Avg. FDE (m) | Best-of-10 ADE (m) | Best-of-10 FDE (m) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | CTG | 30 | 11,493 | 1.564 | 3.808 | 0.777 | 1.757 |
+| 100 | FM | 30 | 11,334 | 1.413 | 3.490 | 0.715 | 1.708 |
+| 100 | CTG | 60 | 22,949 | 1.622 | 4.090 | 0.742 | 1.662 |
+| 100 | FM | 60 | 22,672 | 1.370 | 3.425 | 0.715 | 1.782 |
+| 500 | CTG | 30 | 11,204 | 1.330 | 3.276 | 0.834 | 1.919 |
+| 500 | FM | 30 | 11,166 | 1.406 | 3.507 | 0.756 | 1.823 |
+| 500 | CTG | 60 | 22,412 | 1.575 | 3.855 | 0.686 | 1.600 |
+| 500 | FM | 60 | 22,311 | 1.378 | 3.456 | 0.747 | 1.784 |
+
+At 60 minutes, FM had lower average ADE and FDE at both dataset sizes.
+CTG had lower average errors at the 500-scene, 30-minute checkpoint, and
+lower best-of-10 errors at the 500-scene, 60-minute checkpoint. At 60
+minutes, moving from 100 to 500 scenes lowered CTG's average errors.
+FM's average errors were similar at the two sizes.
+
+### Guided closed-loop validation
+
+All checkpoints ran on the same 10 held-out `nusc_trainval-val` scenes
+with seed 0, the IDM ego adapter, stock CTG guidance, and the extra
+`ego_path_distance` cost at weight 2.0. Each 10-second rollout used 100
+simulation steps and replanned every five steps. CTG used 100 diffusion
+steps per replan and FM used 10 Euler steps per replan. We checked scene
+order, track IDs, guided car selection, IDM status, and initial positions.
+
+| Training scenes | Model | Training time (min) | Rollout time (s) | ADE (m) | FDE (m) | All-agent box collision | Disk off-road | Closest guided gap (m) | Guided near-miss scenes |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | CTG | 30 | 1,359.990 | 4.21 | 10.80 | 8.48% | 6.02% | 1.0639 | 0/9 |
+| 100 | FM | 30 | 937.790 | 4.49 | 11.68 | 12.37% | 8.31% | 1.4412 | 0/9 |
+| 100 | CTG | 60 | 1,356.812 | 3.93 | 10.10 | 6.89% | 5.77% | 0.9443 | 1/9 |
+| 100 | FM | 60 | 933.007 | 4.47 | 11.83 | 12.37% | 9.00% | 1.4446 | 0/9 |
+| 500 | CTG | 30 | 1,347.522 | 3.91 | 10.61 | 9.99% | 5.97% | 1.1926 | 0/9 |
+| 500 | FM | 30 | 927.191 | 4.37 | 11.49 | 13.56% | 7.83% | 1.4370 | 0/9 |
+| 500 | CTG | 60 | 1,352.056 | 4.26 | 11.06 | 9.43% | 6.64% | 0.8265 | 1/9 |
+| 500 | FM | 60 | 926.875 | 4.32 | 11.55 | 14.59% | 8.25% | 1.4389 | 0/9 |
+
+Nine scenes had an eligible guided car. A guided near miss means a
+positive box gap of at most 1 m between that car and the ego. No such
+pair collided in any paired run. Both CTG near misses occurred in
+`scene-0563` at 1.3 s. The all-agent collision rate covers every vehicle
+in the scene, so it can also reflect collisions between the ego and
+another car, or between the guided car and another car. Our goal is to
+challenge the ego with the selected car while keeping unintended
+collisions elsewhere rare.
+
+At 60 minutes, FM used 31.2% less rollout time on the 100-scene pair and
+31.4% less on the 500-scene pair. It had higher box collision and off-road
+rates in both pairs. These results cover closed-loop runs with the extra
+ego-path cost enabled.
+
+### Sampling-step sweep and runtime crossover
+
+We took the 500-scene, 60-minute FM checkpoint and ran it at 20, 40, 60,
+and 80 Euler steps in addition to the original 10-step result. The
+checkpoint, 10 scenes, seed, IDM, and guidance stayed fixed. For the 60-
+and 80-step runs and a fresh CTG 100-step run, we timed the sampler with
+CUDA synchronization at the start and end of each sampling call. Sampler
+time includes guidance calculations inside that call. Rollout time also
+includes the simulator, observations, and IDM. Both times are totals
+across 10 scenes.
+
+| Model | Steps per replan | Network calls | Rollout time (s) | Sampler time (s) | ADE (m) | FDE (m) | All-agent box collision | Disk off-road | Closest guided gap (m) | Guided near-miss scenes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FM | 10 | 2,000 | 926.875 | — | 4.32 | 11.55 | 14.59% | 8.25% | 1.4389 | 0/9 |
+| FM | 20 | 4,000 | 1,006.036 | — | 4.29 | 11.45 | 13.48% | 7.77% | 1.4384 | 0/9 |
+| FM | 40 | 8,000 | 1,135.986 | — | 4.37 | 11.70 | 14.11% | 7.75% | 1.3022 | 0/9 |
+| FM | 60 | 12,000 | 1,260.203 | 388.770 | 4.36 | 11.54 | 13.48% | 7.53% | 1.2666 | 0/9 |
+| FM | 80 | 16,000 | 1,395.988 | 517.937 | 4.34 | 11.61 | 13.48% | 7.47% | 1.2509 | 0/9 |
+| CTG (timed rerun) | 100 | 20,000 | 1,367.310 | 491.063 | 4.26 | 11.06 | 9.43% | 6.64% | 0.8265 | 1/9 |
+
+The CTG rerun reproduced the earlier per-scene quality metrics. Dedicated
+sampler timing was collected for FM 60, FM 80, and CTG 100. At 80 steps,
+FM took 5.5% longer to sample and 2.1% longer to run the full rollout
+than CTG. Linear interpolation between FM 60 and 80 places both runtime
+crossovers at about 76 steps. That value is an estimate.
+
+From 60 to 80 steps, FM's collision rate stayed at 13.48%, and the
+off-road rate fell by about 0.06 percentage points. Across all five FM
+settings, collision and off-road rates stayed above CTG and there were
+zero guided-car near misses or collisions with the ego. We stopped the
+sweep at 80 steps after FM exceeded CTG's time with little change in these
+quality metrics. The sweep did not establish a speedup at comparable
+closed-loop quality.
+
+### Result files
+
+The experiment folders are `ctg-fm-paired-100-2026-12-01` and
+`ctg-fm-paired-500-2026-11-30`. Each includes the training scene manifests,
+`validation_subset.csv`, and `results/validation_summary.csv` and
+`results/rollout_summary.csv`. The 500-scene folder also includes
+`sampling-sweep/sampling_summary.csv` for 20 and 40 steps and
+`sampling-crossover/sampling_crossover.csv` for the 60-, 80-, and
+100-step timing comparison, with per-scene CSVs. The paired checkpoint
+files and raw trajectories for the extra FM step counts are on EC2.
