@@ -49,7 +49,7 @@ def _logged_future(env, scene_index, dt, horizon_steps):
         return None
 
 
-def install_adapter():
+def install_adapter(*, ego_forecasts=None):
     """Make ``guided_rollout`` overwrite the ego action before the env steps."""
     import tbsim.utils.scene_edit_utils as scene_edit_utils
 
@@ -68,12 +68,18 @@ def install_adapter():
         original_get_action = policy.get_action
 
         def get_action(obs, step_index=0):
-            action = original_get_action(obs, step_index)
             dataset = getattr(env, "dataset", None)
             dt = getattr(dataset, "desired_dt", None)
             dt = 0.1 if dt is None else float(dt)
             agents_obs = obs["agents"] if isinstance(obs, dict) and "agents" in obs else obs
-            adapter.apply_action(action, agents_obs, list(env.current_agent_names), dt)
+            names = list(env.current_agent_names)
+            if ego_forecasts is not None:
+                ego_forecasts.clear()
+                ego_forecasts.update(
+                    adapter.preview_ego_futures(agents_obs, names, dt, policy_model.algo_config.horizon)
+                )
+            action = original_get_action(obs, step_index)
+            adapter.apply_action(action, agents_obs, names, dt)
             return action
 
         policy.get_action = get_action
@@ -88,6 +94,8 @@ def install_adapter():
             )
         finally:
             policy.get_action = original_get_action
+            if ego_forecasts is not None:
+                ego_forecasts.clear()
 
     scene_edit_utils.guided_rollout = guided_rollout
 

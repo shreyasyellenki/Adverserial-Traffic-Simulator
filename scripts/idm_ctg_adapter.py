@@ -19,6 +19,7 @@ the same rule ``rollout_idm_ego`` uses on a recording.
 
 import dataclasses
 import sys
+from copy import copy
 from pathlib import Path
 from typing import Optional
 
@@ -225,6 +226,36 @@ class IDMActionAdapter:
         # None means the logged ego stays under parked_speed and CTG keeps it.
         self.controllers = {}
 
+    def _ego_controllers(self, obs, names, dt):
+        for index, name in enumerate(names):
+            if name != EGO_NAME:
+                continue
+            scene_index = int(_scalar(obs["scene_index"], index))
+            key = (scene_index, EGO_NAME)
+            if key not in self.controllers:
+                self.controllers[key] = self._open(obs, names, index, scene_index, dt)
+            yield index, scene_index, self.controllers[key]
+
+    def preview_ego_futures(self, obs, names, dt, horizon):
+        """Predict world positions from the next tick without advancing live IDM."""
+        centroids = obs["centroid"]
+        obs = _numpy_obs(obs)
+        if "scene_index" not in obs:
+            obs["scene_index"] = np.zeros(len(names))
+        forecasts = {}
+        for index, scene_index, controller in self._ego_controllers(obs, names, dt):
+            if controller is None:
+                continue
+            preview = copy(controller)
+            neighbors = _neighbors(obs, names, scene_index, index)
+            points = []
+            for _ in range(horizon):
+                xy, _ = preview.step(dt, neighbors)
+                points.append(xy)
+                neighbors = _advance(neighbors, dt)
+            forecasts[scene_index] = _like(centroids, np.stack(points))
+        return forecasts
+
     def apply(self, positions, yaws, obs, names, dt):
         """Return positions and yaws with the executed ego waypoints replaced.
 
@@ -243,14 +274,7 @@ class IDMActionAdapter:
         if "scene_index" not in obs:
             obs["scene_index"] = np.zeros(len(names))
         steps = min(self.n_execute, positions.shape[1])
-        for index, name in enumerate(names):
-            if name != EGO_NAME:
-                continue
-            scene_index = int(_scalar(obs["scene_index"], index))
-            key = (scene_index, EGO_NAME)
-            if key not in self.controllers:
-                self.controllers[key] = self._open(obs, names, index, scene_index, dt)
-            controller = self.controllers[key]
+        for index, scene_index, controller in self._ego_controllers(obs, names, dt):
             if controller is None or steps == 0:
                 continue
             origin = np.asarray(obs["centroid"][index], dtype=np.float64).reshape(-1)[:2]

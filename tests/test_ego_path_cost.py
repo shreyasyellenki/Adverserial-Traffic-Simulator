@@ -37,7 +37,8 @@ from scripts.run_ctg_guidance import (  # noqa: E402
 
 
 @pytest.mark.parametrize("flow", [False, True])
-def test_guidance_runner_selects_flow_only_when_requested(flow, tmp_path, monkeypatch):
+@pytest.mark.parametrize("new_guidance", [False, True])
+def test_guidance_runner_selects_flow_only_when_requested(flow, new_guidance, tmp_path, monkeypatch):
     import runpy
 
     original = object()
@@ -59,6 +60,8 @@ def test_guidance_runner_selects_flow_only_when_requested(flow, tmp_path, monkey
         assert run_name == "__main__"
         assert composers.DiffuserTrafficModel is (flow_model if flow else original)
         assert "--flow" not in sys.argv
+        assert "--time-aligned-ego-path" not in sys.argv
+        assert "--exclude-guided-from-collision" not in sys.argv
         assert sys.argv[sys.argv.index("--eval_class") + 1] == "Diffuser"
         if flow:
             assert sys.argv[sys.argv.index("--prefix") + 1] == "flow_"
@@ -69,8 +72,12 @@ def test_guidance_runner_selects_flow_only_when_requested(flow, tmp_path, monkey
     args = ["runner", "--eval_class", "Diffuser"]
     if flow:
         args.append("--flow")
+    if new_guidance:
+        args.extend(["--time-aligned-ego-path", "--exclude-guided-from-collision"])
     assert run_ctg_guidance.main(args) == 0
     assert installed[0].get("profile_flow", False) is flow
+    assert installed[0].get("time_aligned", False) is new_guidance
+    assert installed[0]["guided_collision_weight"] == (0.0 if new_guidance else None)
     assert composers.DiffuserTrafficModel is original
     assert sys.argv is original_argv
 
@@ -426,6 +433,121 @@ def test_append_cost_keeps_existing_guidance_and_the_callers_list():
         "params": {"ego_index": 0, "dt": 0.1},
         "agents": [2],
     }
+
+
+def test_new_guidance_uses_global_collision_row_and_scene_local_cost_row():
+    original = {"name": "agent_collision", "weight": 50.0, "params": {}, "agents": None}
+    choices = [AdversaryChoice(7, 3, 5, 2, 4.0)]
+    scene, = append_cost([[original]], choices, 2.0, 0.1, guided_collision_weight=0, time_aligned=True)
+    assert original["params"] == {}
+    assert scene[0]["params"] == {"guided_row": 5}
+    assert scene[0]["weight"] == 50.0
+    assert scene[1]["agents"] == [2]
+    assert scene[1]["params"] == {"ego_index": 3, "dt": 0.1, "scene_index": 7}
+
+
+def test_weight_30_keeps_weight_50_for_pairs_without_the_guided_car():
+    collision = {"name": "agent_collision", "weight": 50.0, "params": {"excluded_agents": None}, "agents": None}
+    offroad = {"name": "map_collision", "weight": 1.0, "params": {}, "agents": None}
+    choices = [AdversaryChoice(7, 3, 5, 2, 4.0)]
+    scene, = append_cost([[collision, offroad]], choices, 2.0, 0.1, guided_collision_weight=30)
+    assert scene[:2] == [
+        {**collision, "weight": 30.0, "params": {"excluded_agents": None, "clone_trajectory": True}},
+        {**collision, "weight": 20.0, "params": {"excluded_agents": None, "guided_row": 5}},
+    ]
+    assert scene[2] == offroad
+    assert scene[3]["params"] == {"ego_index": 3, "dt": 0.1}
+    assert scene[3]["weight"] == 2.0
+    assert collision["weight"] == 50.0 and "guided_row" not in collision["params"]
+
+
+def test_two_collision_terms_backpropagate_with_stock_inplace_detach(monkeypatch):
+    from scripts.ego_path_cost import register_cost
+
+    class StockCollision(torch.nn.Module):
+        def forward(self, x, data_batch, agt_mask=None):
+            x[0] = x[0].detach()
+            return torch.sin(x[1:])
+
+    registry = {"agent_collision": StockCollision}
+    monkeypatch.setitem(
+        sys.modules, "tbsim.utils.guidance_loss",
+        SimpleNamespace(AgentCollisionLoss=StockCollision, GUIDANCE_FUNC_MAP=registry),
+    )
+    collision = register_cost(exclude_guided=True)["agent_collision"]
+    first = collision(clone_trajectory=True)
+    second = collision(guided_row=1)
+    source = torch.tensor([0.0, 0.3, 0.5], requires_grad=True)
+    x = source + 0.0
+    weighted = 30 * first(x, {}).sum() + 20 * second(x, {}).sum()
+    weighted.backward()
+    torch.testing.assert_close(source.grad, torch.tensor([0.0, 1.0, 1.0]) * 50 * source.detach().cos())
+
+
+def test_runner_forwards_guided_collision_weight_only_to_guidance(tmp_path, monkeypatch):
+    from scripts import run_ctg_guidance
+
+    editor = tmp_path / "scene_editor.py"
+    editor.touch()
+    monkeypatch.setattr(run_ctg_guidance, "SCENE_EDITOR", editor)
+    installed = []
+    monkeypatch.setattr(run_ctg_guidance, "install_guidance", lambda weight, **kw: installed.append(kw))
+    seen = []
+    monkeypatch.setattr(run_ctg_guidance.runpy, "run_path", lambda *a, **kw: seen.extend(sys.argv[1:]))
+
+    assert run_ctg_guidance.main(["runner", "--guided-collision-weight", "30", "--seed", "0"]) == 0
+    assert installed[0]["guided_collision_weight"] == 30.0
+    assert installed[0]["time_aligned"] is False
+    assert seen == ["--seed", "0"]
+
+
+def test_collision_variant_preserves_other_vehicle_pairs(monkeypatch):
+    from scripts.ego_path_cost import register_cost
+
+    class StockCollision:
+        def init_mask(self, scenes, device):
+            return (scenes[:, None] == scenes[None, :]) & ~torch.eye(len(scenes), dtype=torch.bool)
+
+    registry = {"agent_collision": StockCollision}
+    monkeypatch.setitem(
+        sys.modules, "tbsim.utils.guidance_loss",
+        SimpleNamespace(AgentCollisionLoss=StockCollision, GUIDANCE_FUNC_MAP=registry),
+    )
+    register_cost(exclude_guided=True)
+    scenes = torch.tensor([7, 7, 7, 8, 8])
+    original = StockCollision().init_mask(scenes, "cpu")
+    loss_type = registry["agent_collision"]
+    assert torch.equal(loss_type().init_mask(scenes, "cpu"), original)
+    actual = loss_type(guided_row=1).init_mask(scenes, "cpu")
+    original[1, :] = False
+    original[:, 1] = False
+    assert torch.equal(actual, original)
+    assert actual[0, 2] and actual[3, 4]
+
+
+def test_time_aligned_cost_reads_latest_forecast_and_guides_only_selected_car():
+    from scripts.ego_path_cost import EgoTimeAlignedDistance
+
+    data = batch(
+        centroid=[[0, 0], [0, 0]], yaw=[0, 0], names=["ego", "car"],
+        target=[[[0.2, 0.0], [5.0, 0.0]], [[0.2, 0.0], [5.0, 0.0]]],
+        matrices=identity_matrices(2),
+    )
+    x = torch.zeros((2, 1, 2, 6), requires_grad=True)
+    with torch.no_grad():
+        x[1, 0, :, 0] = torch.tensor([5.0, 1.0])
+    forecasts = {7: torch.tensor([[1.0, 0.0], [5.0, 0.0]])}
+    cost = EgoTimeAlignedDistance(ego_index=0, scene_index=7, forecasts=forecasts)
+    cost.init_for_batch(data)
+    value = cost(x, data, [False, True])
+    assert value.item() == pytest.approx(4.0)
+    value.sum().backward()
+    assert x.grad[1].abs().sum().item() > 0
+    assert x.grad[0].abs().sum().item() == 0
+    forecasts[7] = torch.tensor([[5.0, 0.0], [1.0, 0.0]])
+    assert cost(x, data, [False, True]).item() == pytest.approx(0.0)
+    forecasts.clear()
+    assert cost(x, data, [False, True]).item() == pytest.approx(0.0)
 
 
 def test_a_scene_without_an_adversary_is_left_unchanged():

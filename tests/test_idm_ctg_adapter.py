@@ -7,6 +7,7 @@ ego is left unchanged. No checkpoint or GPU is required.
 
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -90,6 +91,64 @@ class CloneAction:
 class Rollout:
     def __init__(self, agents):
         self.agents = agents
+
+
+def test_preview_starts_one_step_ahead_and_leaves_live_idm_state_alone():
+    names = ["ego"]
+    dt = 0.1
+    obs = observation([9], [[4.0, 3.0]], [0.0], [5.0], straight_future(1, 5.0, dt), names)
+    adapter = IDMActionAdapter(n_execute=2)
+    first = adapter.preview_ego_futures(obs, names, dt, horizon=52)[9]
+    driver = adapter.controllers[(9, "ego")]
+    assert driver.s == 0
+    assert driver.speed == 5.0
+    assert first.shape == (52, 2)
+    assert first[0] == pytest.approx([4.5, 3.0])
+    ego_positions, _ = adapter.apply(*action(1, 2), obs, names, dt)
+    assert ego_positions[0] + obs["centroid"][0] == pytest.approx(first[:2])
+    obs["centroid"][0] = first[1]
+    second = adapter.preview_ego_futures(obs, names, dt, horizon=52)[9]
+    assert second[0] == pytest.approx(first[2])
+    assert driver.s == pytest.approx(1.0)
+
+
+def test_rollout_updates_forecast_before_each_model_call(monkeypatch):
+    from scripts import run_ctg_idm
+
+    forecasts = {}
+    snapshots = []
+    names = ["ego"]
+    dt = 0.1
+    facts = observation([4], [[0.0, 0.0]], [0.0], [5.0], straight_future(1, 5.0, dt), names)
+
+    def sample(obs, step_index):
+        snapshots.append((step_index, forecasts[4].copy()))
+        return Rollout(CloneAction(*action(1, 2)))
+
+    def rollout(env, policy, policy_model, **kwargs):
+        first = policy.get_action({"agents": facts}, 0)
+        facts["centroid"][0] += first.agents.positions[0, 1]
+        policy.get_action({"agents": facts}, 2)
+
+    root = ModuleType("tbsim")
+    root.utils = ModuleType("tbsim.utils")
+    editor = ModuleType("tbsim.utils.scene_edit_utils")
+    editor.guided_rollout = rollout
+    root.utils.scene_edit_utils = editor
+    for module in (root, root.utils, editor):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    run_ctg_idm.install_adapter(ego_forecasts=forecasts)
+    env = SimpleNamespace(current_agent_names=names, dataset=SimpleNamespace(desired_dt=dt))
+    policy = SimpleNamespace(get_action=sample)
+    model = SimpleNamespace(algo_config=SimpleNamespace(horizon=4))
+    editor.guided_rollout(env, policy, model, n_step_action=2)
+
+    assert [step for step, _ in snapshots] == [0, 2]
+    assert snapshots[0][1][:, 0] == pytest.approx([0.5, 1.0, 1.5, 2.0])
+    assert snapshots[1][1][:, 0] == pytest.approx([1.5, 2.0, 2.5, 3.0])
+    assert policy.get_action is sample
+    assert not forecasts
 
 
 def test_local_roundtrip_matches_the_env_transform():

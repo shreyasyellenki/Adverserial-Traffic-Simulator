@@ -15,6 +15,7 @@ alone: the mask zeros its output, so a gradient on it would not be executed.
 
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -192,10 +193,36 @@ def choose_adversaries(names, batch, dt, moving_speed_th=MOVING_SPEED_TH):
     return choices
 
 
-def append_cost(guidance_config, choices: Sequence[AdversaryChoice], weight, dt):
+def _reweight_collision(scene, guided_row, guided_weight):
+    entries = []
+    for entry in scene:
+        if entry["name"] != "agent_collision":
+            entries.append(entry)
+            continue
+        stock_weight = float(entry["weight"])
+        if not 0 <= guided_weight <= stock_weight:
+            raise ValueError(f"Guided collision weight must be between 0 and {stock_weight:g}.")
+        if guided_weight > 0:
+            params = entry["params"]
+            if guided_weight < stock_weight:
+                # Stock CTG detaches stationary rows in-place. Two terms must
+                # use separate tensors so the second preserves the first's gradient.
+                params = dict(params, clone_trajectory=True)
+            entries.append(dict(entry, weight=guided_weight, params=params))
+        if guided_weight < stock_weight:
+            # The difference applies only to pairs without the guided car.
+            params = dict(entry["params"], guided_row=int(guided_row))
+            entries.append(dict(entry, weight=stock_weight - guided_weight, params=params))
+    return entries
+
+
+def append_cost(
+    guidance_config, choices: Sequence[AdversaryChoice], weight, dt, *,
+    guided_collision_weight=None, time_aligned=False,
+):
     """Add one ego-path entry to each scene that has an adversary.
 
-    Existing entries are kept. The input list is not modified.
+    Stock entries are preserved by default. The input list is not modified.
     """
     if guidance_config is None:
         scenes = [[] for _ in choices]
@@ -208,11 +235,16 @@ def append_cost(guidance_config, choices: Sequence[AdversaryChoice], weight, dt)
     for scene, choice in zip(scenes, choices):
         if choice.adversary_index is None:
             continue
+        if guided_collision_weight is not None:
+            scene[:] = _reweight_collision(scene, choice.adversary_index, guided_collision_weight)
+        params = {"ego_index": int(choice.ego_index), "dt": float(dt)}
+        if time_aligned:
+            params["scene_index"] = int(choice.scene_index)
         scene.append(
             {
                 "name": COST_NAME,
                 "weight": float(weight),
-                "params": {"ego_index": int(choice.ego_index), "dt": float(dt)},
+                "params": params,
                 "agents": [int(choice.within_scene)],
             }
         )
@@ -250,9 +282,13 @@ class EgoPathDistance(nn.Module):
     def init_for_batch(self, example_batch):
         self.polyline = _polyline_from_batch(example_batch, self.ego_index, self.dt)
 
-    def forward(self, x, data_batch, agt_mask=None):
+    def _distance(self, world, data_batch):
         if self.polyline is None:
-            self.polyline = _polyline_from_batch(data_batch, self.ego_index, self.dt)
+            self.init_for_batch(data_batch)
+        polyline = self.polyline.to(device=world.device, dtype=world.dtype)
+        return polyline_distance(world, polyline)
+
+    def forward(self, x, data_batch, agt_mask=None):
         local = x[..., :2]
         speeds = opening_speeds(
             data_batch["target_positions"], data_batch.get("target_availabilities"), self.dt
@@ -261,7 +297,7 @@ class EgoPathDistance(nn.Module):
         moving = moving.view(-1, *([1] * (local.ndim - 1)))
         local = torch.where(moving, local, local.detach())
         world = positions_to_world(local, data_batch["world_from_agent"])
-        distance = polyline_distance(world, self.polyline.to(device=world.device, dtype=world.dtype))
+        distance = self._distance(world, data_batch)
         distance = torch.where(
             torch.isfinite(distance), distance, torch.full_like(distance, 1e6)
         )
@@ -272,9 +308,53 @@ class EgoPathDistance(nn.Module):
         return loss[mask]
 
 
-def register_cost():
-    """Make the name ``ego_path_distance`` construct ``EgoPathDistance``."""
-    from tbsim.utils.guidance_loss import GUIDANCE_FUNC_MAP
+class EgoTimeAlignedDistance(EgoPathDistance):
+    """Minimum same-timestep distance to the current IDM forecast."""
 
-    GUIDANCE_FUNC_MAP[COST_NAME] = EgoPathDistance
+    def __init__(self, ego_index, scene_index, forecasts, dt=0.1):
+        super().__init__(ego_index, dt)
+        self.scene_index = scene_index
+        self.forecasts = forecasts
+
+    def init_for_batch(self, example_batch):
+        pass
+
+    def _distance(self, world, data_batch):
+        ego_xy = self.forecasts.get(self.scene_index)
+        if ego_xy is None:
+            # A parked ego kept by the learned policy has no IDM forecast.
+            return world[..., 0] * 0.0
+        reference = torch.as_tensor(ego_xy, device=world.device, dtype=world.dtype)
+        return torch.linalg.vector_norm(world - reference, dim=-1)
+
+
+def register_cost(*, exclude_guided=False, ego_forecasts=None):
+    """Register these simulation costs under the existing CTG names."""
+    from tbsim.utils.guidance_loss import AgentCollisionLoss, GUIDANCE_FUNC_MAP
+
+    class AgentCollisionWithExclusion(AgentCollisionLoss):
+        def __init__(self, guided_row=None, clone_trajectory=False, **kwargs):
+            super().__init__(**kwargs)
+            self.guided_row = guided_row
+            self.clone_trajectory = clone_trajectory
+
+        def forward(self, x, data_batch, agt_mask=None):
+            if self.clone_trajectory:
+                x = x.clone()
+            return super().forward(x, data_batch, agt_mask=agt_mask)
+
+        def init_mask(self, batch_scene_index, device):
+            mask = super().init_mask(batch_scene_index, device)
+            if self.guided_row is not None:
+                mask[self.guided_row, :] = False
+                mask[:, self.guided_row] = False
+            return mask
+
+    GUIDANCE_FUNC_MAP["agent_collision"] = (
+        AgentCollisionWithExclusion if exclude_guided else AgentCollisionLoss
+    )
+    GUIDANCE_FUNC_MAP[COST_NAME] = (
+        EgoPathDistance if ego_forecasts is None
+        else partial(EgoTimeAlignedDistance, forecasts=ego_forecasts)
+    )
     return GUIDANCE_FUNC_MAP
